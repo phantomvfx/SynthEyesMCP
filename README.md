@@ -1,0 +1,155 @@
+# SynthEyes MCP
+
+An [MCP](https://modelcontextprotocol.io) server that lets Claude (or any MCP
+client) drive a **local SynthEyes Pro** through its SyPy3 Python API: open
+plates, run auto-track and solve, read trackers and solved cameras, edit
+attributes (undoable), answer SynthEyes dialogs, save scenes and export to
+Nuke, Maya, Blender, Alembic, FBX and more.
+
+Repo: <https://github.com/phantomvfx/SynthEyesMCP>
+Built and tested against SynthEyes 2026 (26.02.4636), Windows 11, Python 3.11, `mcp` 1.30.
+
+> Requires a licensed **SynthEyes Pro** (SyPy is Pro only). Not affiliated
+> with Boris FX. See [Licensing](#licensing).
+
+## Contents
+
+- [Quick start](#quick-start) · [Tools](#tools) · [VFX skill](#vfx-skill-for-claude-code)
+- [Behaviour worth knowing](#behaviour-worth-knowing) · [Tests](#tests) · [Layout](#layout) · [Licensing](#licensing)
+
+## Quick start
+
+```powershell
+git clone https://github.com/phantomvfx/SynthEyesMCP L:\SynthEyesMCP
+cd L:\SynthEyesMCP
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# SyPy3 ships inside SynthEyes: copy it into the venv (the manual's own method)
+New-Item -ItemType Directory .\.venv\Lib\site-packages\SyPy3 -Force | Out-Null
+Copy-Item "L:\Apps\BorisFX\SynthEyes 2026\SyPy3\*.py" .\.venv\Lib\site-packages\SyPy3\
+```
+
+Register with Claude Code (user scope, so it works in every project):
+
+```powershell
+claude mcp add syntheyes --scope user -- "L:\SynthEyesMCP\.venv\Scripts\python.exe" "L:\SynthEyesMCP\server.py"
+```
+
+Start a new Claude Code session so the tools load, then ask it to run `status`.
+
+**Configuration** (optional environment variables; add with `-e NAME=value`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SYNTHEYES_EXE` | `L:\Apps\BorisFX\SynthEyes 2026\SynthEyes64.exe` | SynthEyes executable. Change after an upgrade/move; no code edit needed. |
+| `SYNTHEYES_LAUNCH_WAIT` | `60` | Seconds to wait for a fresh SynthEyes to start listening. |
+| `SYNTHEYES_TIMEOUT` | `300` | Per-command socket timeout (seconds). A timeout is treated as a lost connection. |
+
+After a SynthEyes upgrade, re-copy SyPy3 (same `Copy-Item` as above) and update `SYNTHEYES_EXE`.
+
+## Tools
+
+| Group | Tools |
+|---|---|
+| Session | `status`, `launch`, `disconnect`, `close_syntheyes` |
+| Scene | `scene_summary`, `list_objects`, `new_scene_and_shot`, `add_shot`, `open_scene`, `save_scene` |
+| Data | `get_attr`, `get_attr_frames`, `set_attr` (undoable) |
+| Actions & dialogs | `list_actions`, `run_action`, `popup_info`, `popup_click`, `set_ui` |
+| Output | `export` (waits for the file), `save_scene` |
+| Escape hatch | `run_python` (live `hlev`, persistent namespace, optional undo block) |
+
+The server sends clients an `instructions` string listing the key Sizzle
+attribute names (`wvec`, `trans`, `errorHpix`, `rmserr`, `isSolved`, ...).
+Full reference: `SizzleManual.pdf` and `SyPyManual.pdf` in the SynthEyes
+`Documentation` folder.
+
+## VFX skill for Claude Code
+
+`.claude/skills/syntheyes-vfx/SKILL.md` teaches Claude the production
+workflow: plate intake, auto-track/solve, solve QC with real thresholds
+(`rmserr`, `errorHpix`), cleanup, coordinate/lens questions to ask, save, export
+to each target app, handoff report, and safety rules. It loads automatically
+when Claude Code is opened in this repo. To use it in your show folders
+install it at user level:
+
+```powershell
+New-Item -ItemType Directory "$HOME\.claude\skills\syntheyes-vfx" -Force | Out-Null
+Copy-Item .\.claude\skills\syntheyes-vfx\SKILL.md "$HOME\.claude\skills\syntheyes-vfx\"
+```
+
+## Behaviour worth knowing
+
+* **SynthEyes is launched by the server** with a private random port + PIN
+  (`-l port -pin pin`, localhost only). It does not attach to a SynthEyes you
+  started by hand (SyPy needs the port/PIN given at launch).
+* **SynthEyes outlives the server, and the next session reattaches.** Claude
+  starts a fresh server per session; SynthEyes (with your scene) stays open.
+  Its pid/port/PIN are kept in `%LOCALAPPDATA%\SynthEyesMCP\session.json`, and
+  the next server's `status` or first tool call reconnects to it instead of
+  launching a second copy. Delete that file to forget a session.
+  *Why WMI:* MCP clients run servers in a kill-on-close Windows job object that
+  forbids breakaway, so an ordinary child process (even "detached") dies with
+  the server and takes unsaved work with it. SynthEyes is therefore started via
+  WMI `Win32_Process.Create` (outside the job, same desktop session). `status`
+  reports `survives_server_exit`; it is false only if WMI is unavailable.
+* **Never blocks on dialogs.** Actions use the "AndContinue" calls; look at
+  `popup` in the result / `popup_info`, answer with `popup_click` (label match is
+  case-insensitive and ignores `&`). Progress dialogs (Stop button) mean "still
+  running": poll `status`.
+* **Long jobs are asynchronous** (auto-track, solve): start with
+  `run_action("Summary/AUTO")`, poll `status` / `scene_summary`.
+* **Exporter names** are the titles in File > Export (the first line of each
+  script in `<SynthEyes>\scripts`): `Nuke (Current)`, `Blender (Python)`,
+  `Alembic 1.5+`, `Filmbox FBX`, `Maya ASCII Updated`, `Plain Camera Path`, ...
+* **Unknown attribute names read as `null` instead of raising** (SynthEyes
+  behaviour). A null can mean a typo. Frames are 0-based.
+* **Safety:** `close_syntheyes` refuses with unsaved changes; `save_scene`
+  refuses to overwrite a different existing file without `overwrite=true`; scene
+  edits go through undo blocks (Ctrl+Z works); the server never quits SynthEyes
+  when it exits, it only drops its socket.
+* **Bug fix:** SyPy3's `SyPyCore.Send()` mishandles partial socket writes;
+  `bridge.py` replaces it with `sendall`.
+* Windows only (WMI launch, `ctypes.windll`).
+
+## Tests
+
+SynthEyes must not be running; the suites launch real instances and kill them.
+
+```powershell
+.\.venv\Scripts\python.exe tests\test_e2e.py
+.\.venv\Scripts\python.exe tests\test_lifecycle.py
+
+# optional: also run a real auto-track + solve + exports on your footage
+# (use a COPY: SynthEyes writes an .ifl file beside image sequences)
+$env:SYN_TEST_PLATE = "D:\copy\of\shot.0001.jpg"
+.\.venv\Scripts\python.exe tests\test_e2e.py
+```
+
+`test_e2e.py` drives the server over the real MCP stdio protocol (stdout
+cleanliness, errors, dialogs, save, export, kill/recover).
+`test_lifecycle.py` proves SynthEyes survives the server exiting or being
+killed and that the next server reattaches to the same instance and scene.
+`tests\make_footage.py` regenerates a tiny synthetic plate in `tests\data`.
+
+## Layout
+
+| Path | Purpose |
+|---|---|
+| `server.py` | MCP tools (stdio) and the client-facing `INSTRUCTIONS` |
+| `bridge.py` | Connection lifecycle, lock, stdout guard, undo, serialization, session file, `Send()` fix |
+| `.claude/skills/syntheyes-vfx/SKILL.md` | Claude Code skill for VFX production use |
+| `CLAUDE.md`, `AGENTS.md` | Contributor/agent guidance for working on this repo |
+| `tests/` | `test_e2e.py`, `test_lifecycle.py`, footage generator, exploration scripts |
+| `requirements.txt`, `requirements.lock.txt` | Pinned dependencies (`mcp<2`) |
+
+Nothing depends on this folder's location.
+
+## Licensing
+
+SyPy exists to improve an artist's own workflow (SynthEyes Pro license). Use
+this interactively, on the license holder's own machine, directed by that
+person. Do not use it to process shots unattended in bulk, to share or remote a
+license, or to build a service for third parties. SyPy itself only connects to
+localhost. SyPy3 is part of SynthEyes and is **not** redistributed in this
+repository; copy it from your own install.

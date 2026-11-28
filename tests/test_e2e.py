@@ -64,7 +64,8 @@ async def main():
                       "popup_info", "popup_click", "run_python", "new_scene_and_shot",
                       "open_scene", "export", "disconnect", "close_syntheyes", "set_ui",
                       "save_scene", "prune_trackers", "set_dialog_value",
-                      "save_image_sequence", "add_layout_cones", "export_layout_alembic"]:
+                      "save_image_sequence", "add_layout_cones", "export_layout_alembic",
+                      "lens_state", "apply_lens_workflow", "deliver_track"]:
                 check(f"tool registered: {t}", t in tools)
 
             err, st = await call(s, "status")
@@ -308,6 +309,22 @@ async def main():
             check("layout alembic: no solved trackers is an error (nothing written)",
                   err and "no solved trackers" in str(v)
                   and not os.path.exists(os.path.join(tempfile.gettempdir(), "syn_mcp_e2e_layout0.abc")), v)
+            # lens workflow / delivery guards on an unsolved, undistorted scene
+            err, v = await call(s, "lens_state")
+            check("lens_state reports no distortion, no prep change",
+                  not err and v["solver_distortion"] is False and v["prep_changed"] is False, v)
+            pre = os.path.join(tempfile.gettempdir(), "syn_mcp_e2e_prelens.sni")
+            if os.path.exists(pre):
+                os.remove(pre)
+            err, v = await call(s, "apply_lens_workflow", save_before=pre)
+            check("apply_lens_workflow refuses without solver distortion (nothing saved)",
+                  err and "no lens distortion" in str(v) and not os.path.exists(pre), v)
+            proj0 = tempfile.mkdtemp(prefix="syn_mcp_e2e_proj0_")
+            err, v = await call(s, "deliver_track", project_root=proj0, shot="bad name")
+            check("deliver_track rejects a shot name with spaces", err and "plain name" in str(v), v)
+            err, v = await call(s, "deliver_track", project_root=proj0, shot="sh010")
+            check("deliver_track refuses an unsolved camera", err and "not solved" in str(v), v)
+            shutil.rmtree(proj0, ignore_errors=True)
 
             # optional: real auto-track + solve on user-provided footage
             real = os.environ.get("SYN_TEST_PLATE")
@@ -436,6 +453,29 @@ async def main():
                       not err and v.get("written") is False and v["popup"].get("open") is True, v)
                 err, v = await call(s, "popup_click", control="ok")
                 check("unknown-exporter dialog dismissed", not err and v["popup"].get("open") is False, v)
+                # the tracking delivery folder
+                proj = tempfile.mkdtemp(prefix="syn_mcp_e2e_proj_")
+                err, ls = await call(s, "lens_state")
+                err, v = await call(s, "deliver_track", project_root=proj, shot="sh010")
+                if ls.get("solver_distortion"):
+                    check("deliver_track refuses while the solver holds distortion, names apply_lens_workflow",
+                          err and "apply_lens_workflow" in str(v), v)
+                else:
+                    vdir = os.path.join(proj, "shots", "sh010", "track", "v001")
+                    man = json.load(open(os.path.join(vdir, "manifest.json"))) if not err else {}
+                    check("deliver_track writes a complete delivery",
+                          not err and man.get("status") == "complete" and all(
+                              os.path.getsize(os.path.join(vdir, p)) > 200 for p in (
+                                  man["files"]["sni"], man["files"]["layout_abc"]["path"],
+                                  man["files"]["nuke_nk"], man["files"]["blender_py"]["path"])), v)
+                    check("delivery manifest: undistorted, plate resolution, fps, 12 cones",
+                          not err and man["lens"]["distorted"] is False
+                          and man["camera"]["render_resolution"] == man["plate"]["resolution"]
+                          and isinstance(man["plate"]["fps"], float) and len(man["cones"]["names"]) == 12
+                          and man["camera"]["focal_mm"] and man["plate"]["frames"][0] is not None, man)
+                    err, v = await call(s, "deliver_track", project_root=proj, shot="sh010")
+                    check("deliver_track refuses a non-empty version folder", err and "already has files" in str(v), v)
+                shutil.rmtree(proj, ignore_errors=True)
 
             # refuse to quit with unsaved changes (dirty the scene again first)
             await call(s, "run_python", undo_title="e2e dirty", code="hlev.CreateNewTracker(hlev.Cameras()[0])")

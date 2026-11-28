@@ -87,6 +87,11 @@ opening an image sequence makes SynthEyes write an `.ifl` beside the images.
 - Exporter dialogs change with the scene: without a lens workflow the
   "Remove Lens Workflow:" dropdown is replaced by the text "Camera has no lens
   distortion". Pass such labels in `_export_with_options(optional=...)`.
+- Lens Workflow applied = shot `width`/`height` != `rawWidth`/`rawHeight` (or
+  `backPlateWidth` != `rawBackPlateWidth`); `lensHasDistortion` goes to 0.
+  Running it twice compounds; `apply_lens_workflow` refuses.
+- Exporting from a never-saved scene can raise "use auto-save?" (Blender
+  (Python) did): `deliver_track` saves the `.sni` before exporting.
 - Alembic time is in seconds: a Blender scene must run at the shot's rate
   (23.976 = fps 24 / fps_base 1.001) or the camera drifts by mid-shot.
 - `Popup()` also reports progress dialogs ("Computing Blips", has a Stop

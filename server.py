@@ -656,7 +656,7 @@ def _add_cones(h, count, trackers, object, max_error_hpix, size, tip_down,
            "removed_names": removed[:50],
            "skipped": skipped, "height": round(height, 4), "radius": round(radius, 4),
            "up_axis": "Z" if up == 2 else "Y", "tip_down": tip_down,
-           "names": made[:50], "next": "save_scene, then export_layout_alembic"}
+           "names": made[:50], "next": "deliver_track (or save_scene + export_layout_alembic)"}
     if picked_info is not None:
         res["picked"] = picked_info
         med = statistics.median(p["errorHpix"] for p in picked_info)
@@ -1243,7 +1243,6 @@ def add_shot(path: str, aspect: float = 0.0) -> dict:
     return bridge.call(q)
 
 
-@mcp.tool()
 def _export_menu_id(h, export_type: str) -> int:
     """Menu id of File > Export > ... > <export_type> (searched recursively)."""
     h.InitMenu()
@@ -1465,6 +1464,340 @@ def export_layout_alembic(export_file: str, cones: int = 12,
             res["warning"] = "export flags not fully restored; check trackers' Exportable"
         return res
     return bridge.call(q)
+
+
+# ------------------------------------------------------------ lens workflow
+
+def _lens_state(h) -> dict:
+    """Where the lens distortion lives. Verified discriminator: after the
+    Lens Workflow the solver's lens params read 0 and the shot's output
+    (width/height/backPlateWidth) differs from the source plate
+    (rawWidth/rawHeight/rawBackPlateWidth)."""
+    sh = h.Shots()[0]
+    c = h.Cameras()[0]
+    w, hh = sh.Get("width"), sh.Get("height")
+    rw, rh = sh.Get("rawWidth"), sh.Get("rawHeight")
+    bp, rbp = sh.Get("backPlateWidth"), sh.Get("rawBackPlateWidth")
+    resized = (w, hh) != (rw, rh) or abs((bp or 0) - (rbp or 0)) > 1e-6
+    return {"solver_distortion": c.Get("lensHasDistortion") == 1.0,
+            "prep_changed": resized,
+            "plate_resolution": [int(rw), int(rh)], "output_resolution": [int(w), int(hh)],
+            "overscan": round(w / rw, 6) if rw else None,
+            "raw_back_plate_mm": rbp, "back_plate_mm": bp,
+            "fov": c.Get("fov"), "rmserr": c.Get("rmserr")}
+
+
+@mcp.tool()
+def lens_state() -> dict:
+    """Is there lens distortion, and where: in the solver (needs the Lens
+    Workflow before Blender/Alembic layout delivery), or already moved into the
+    image prep by a Lens Workflow run (output size/back plate != plate)."""
+    return bridge.call(_lens_state)
+
+
+@mcp.tool()
+def apply_lens_workflow(save_before: str, overwrite: bool = False) -> dict:
+    """Run SynthEyes' Lens Workflow in TWO-PASS mode (Redistorted(2)) on a
+    solve that has lens distortion, so the camera becomes the overscan,
+    undistorted camera that matches undistorted plates (Blender/Alembic), and
+    Nuke gets LensDistortion undistort/redistort nodes.
+
+    Decide first that the distortion is REAL (lens grid, known lens, clear
+    improvement in the solve); a weak-parallax fit can "find" distortion that
+    is noise, and this tool cannot tell. Guards: refuses if the solver holds
+    no distortion, if a Lens Workflow already ran (it must not run twice), if
+    cone_* meshes exist (add cones after), or with a dialog open. Saves the
+    scene to `save_before` (.sni) FIRST, then runs, then verifies: no crash
+    warning, solver distortion 0, output larger than the plate, rmserr
+    unchanged. Does not save the result: save/deliver afterwards."""
+    _refuse_if_crashing()
+    path = os.path.abspath(save_before)
+    if not path.lower().endswith(".sni"):
+        raise BridgeError("save_before must be a .sni path")
+    if not os.path.isdir(os.path.dirname(path)):
+        raise BridgeError("save_before folder does not exist")
+    if os.path.exists(path) and not overwrite:
+        raise BridgeError(f"{path} exists; pass overwrite=true to replace it")
+
+    def check(h):
+        if h.Popup().IsValid():
+            raise BridgeError(f"a dialog is open ({h.Popup().Name()!r}); resolve it first")
+        st = _lens_state(h)
+        if st["prep_changed"]:
+            raise BridgeError(f"a Lens Workflow (or other image-prep resize) is already in "
+                              f"place: output {st['output_resolution']} vs plate "
+                              f"{st['plate_resolution']}; it must not run twice")
+        if not st["solver_distortion"]:
+            raise BridgeError("the solver has no lens distortion: nothing to do "
+                              "(deliver the shot as is)")
+        if any(str(m.Get("nm")).startswith(CONE_PREFIX) for m in h.Meshes()):
+            raise BridgeError("cone_* meshes exist: run the Lens Workflow first, then add cones")
+        return st
+    before = bridge.call(check)
+    saved = save_scene(path, overwrite=overwrite)
+    if not saved.get("saved"):
+        raise BridgeError(f"could not save {path} before the Lens Workflow: {saved}")
+
+    def run(h):
+        name = "Summary/Lens workflow"
+        prev_room = _ensure_room_for(h, name)
+        h.Main().ByID(h.ActionID(name)).ClickAndContinue()
+        pop = _settle(h, None, "opens")
+        if pop.get("title") != "Advanced Lens Workflow":
+            raise BridgeError(f"Lens Workflow dialog did not open: {pop}")
+        p = h.Popup()
+        want = {1001: False, 1002: True, 1003: False, 1004: False, 1005: True}
+        for cid, val in want.items():
+            now = _set_control(p.ByID(cid), val)
+            if now is not val:
+                p.ByID(2).ClickAndContinue()
+                raise BridgeError(f"Lens Workflow control {cid}: set {val}, reads {now}; cancelled")
+        p.ByID(1).ClickAndContinue()                       # OK
+        for _ in range(240):                               # up to ~60 s
+            time.sleep(0.25)
+            if _crash_dialog():
+                break
+            if not h.Popup().IsValid():
+                break
+        if prev_room:
+            h.SetRoom(prev_room)
+        return _lens_state(h)
+    after = bridge.call(run)
+    crash = _crash_dialog()
+    problems = []
+    if crash:
+        problems.append(f"SynthEyes shows {crash!r}")
+    else:
+        if after["solver_distortion"]:
+            problems.append("solver still holds distortion")
+        if not after["output_resolution"][0] > before["output_resolution"][0]:
+            problems.append("output did not grow (not an overscan two-pass result)")
+        if abs((after["rmserr"] or 0) - (before["rmserr"] or 0)) > 1e-6 * max(1.0, before["rmserr"] or 1):
+            problems.append(f"rmserr changed {before['rmserr']} -> {after['rmserr']}")
+    if problems:
+        raise BridgeError("Lens Workflow result failed checks: " + "; ".join(problems)
+                          + f". Nothing saved; the pre-lens scene is {path}")
+    return {"applied": "two_pass", "saved_before": path, "before": before, "after": after,
+            "next": "add cones / deliver_track (they save the result)"}
+
+
+# ------------------------------------------------------------ delivery
+
+def _fps_ratio(rate) -> str:
+    if not isinstance(rate, (int, float)) or rate <= 0:
+        return "unknown"
+    for base in (24, 30, 48, 60, 120):
+        if abs(rate - base * 1000 / 1001) < 1e-4:
+            return f"{base}/1.001"
+    return f"{rate:g}/1"
+
+
+def _parse_nk(path: str) -> dict:
+    """Facts from the SynthEyes Nuke export that the layout needs."""
+    import re
+    txt = open(path, encoding="utf-8", errors="replace").read()
+    out: dict = {}
+
+    def first(pat, cast=str, blob=txt):
+        m = re.search(pat, blob, re.M)
+        return cast(m.group(1)) if m else None
+    root = txt[txt.find("Root {"):]
+    root = root[:root.find("\n}")]
+    out["first_frame"] = first(r"^\s*first_frame (-?\d+)", int, root)
+    out["last_frame"] = first(r"^\s*last_frame (-?\d+)", int, root)
+    out["root_format"] = first(r'^\s*format "(\d+ \d+)', str, root)
+    rd = txt[txt.find("\nRead {"):]
+    out["plate_file"] = first(r'^\s*file "([^"]+)"', str, rd[:rd.find("\n}")])
+    out["plate_format"] = first(r'^\s*format "(\d+ \d+)', str, rd[:rd.find("\n}")])
+    cam = txt[txt.find("\nCamera2 {"):]
+    cam = cam[:cam.find("\n}")]
+    out["focal_mm"] = first(r"focal \{\{y x-?\d+ ([\d.]+)", float, cam) or first(r"^\s*focal ([\d.]+)", float, cam)
+    out["haperture_mm"] = first(r"^\s*haperture ([\d.]+)", float, cam)
+    out["vaperture_mm"] = first(r"^\s*vaperture ([\d.]+)", float, cam)
+    out["lens_nodes"] = re.findall(r'^\s*distortionModelPreset "([^"]+)"', txt, re.M)
+    out["has_undistort"] = "output Undistort" in txt
+    out["has_redistort"] = "output Redistort" in txt
+    return out
+
+
+NUKE_TRACK_OPTIONS = {
+    "Timeline setup": "Match frames",
+    "Use LensDistort node": True,
+    "Allow solver distortion": True,
+    "Remove Lens Workflow:": "None",            # only shown when a Lens Workflow ran
+    "Export meshes as OBJ/USD": "Never",        # cones etc. stay out of Nuke
+    "Projection screens": "None",
+    "Output trackers as:": "Axis cloud",
+}
+
+
+@mcp.tool()
+def deliver_track(project_root: str, shot: str, version: int = 1,
+                  cones: int = 12, overwrite: bool = False) -> dict:
+    """Write the tracking delivery for one shot (step after a good solve):
+
+    <project_root>/shots/<shot>/track/v001/
+        <shot>_track_v001.sni            final scene (with the cones)
+        camera/<shot>_layout_v001.abc    PRIMARY: camera + layout cones
+        camera/<shot>_cam_v001_blender.py  backup only (see manifest)
+        nuke/<shot>_track_v001.nk        Nuke camera (+ LensDistortion nodes)
+        manifest.json                    the contract for comp/layout
+
+    Refuses while the solver still holds lens distortion: decide whether it is
+    real, then apply_lens_workflow(save_before=<that folder>/<shot>_track_v001
+    _prelens.sni) or zero the distortion and re-solve. Adds `cones` (12)
+    automatically if none exist. Refuses a non-empty version folder (other
+    than a *_prelens.sni) unless overwrite=True. Stops at the first failure;
+    manifest.json is written last, with status "complete" or "failed"."""
+    import datetime
+    import json
+    import re
+    _refuse_if_crashing()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", shot or ""):
+        raise BridgeError("shot must be a plain name (letters, digits, _ . -)")
+    if version < 1:
+        raise BridgeError("version must be >= 1")
+    if not os.path.isdir(project_root):
+        raise BridgeError(f"project_root does not exist: {project_root}")
+    v = f"v{version:03d}"
+    root = os.path.join(os.path.abspath(project_root), "shots", shot, "track", v)
+    prelens = os.path.join(root, f"{shot}_track_{v}_prelens.sni")
+    if os.path.isdir(root):
+        other = [f for f in os.listdir(root) if os.path.join(root, f) != prelens]
+        if other and not overwrite:
+            raise BridgeError(f"{root} already has files {other[:6]}; use the next version "
+                              "or overwrite=true")
+
+    def pre(h):
+        if h.Popup().IsValid():
+            raise BridgeError(f"a dialog is open ({h.Popup().Name()!r}); resolve it first")
+        cams = h.Cameras()
+        if not cams or cams[0].Get("isSolved") != 1.0:
+            raise BridgeError("the camera is not solved")
+        st = _lens_state(h)
+        if st["solver_distortion"]:
+            raise BridgeError(
+                "the solver still holds lens distortion, which Blender/Alembic cannot "
+                "carry. If it is real: apply_lens_workflow(save_before="
+                f"{prelens!r}), then deliver_track again. If it is noise: zero "
+                "the lens parameters, re-solve, re-check.")
+        trs = cams[0].Trackers()
+        solved = sum(1 for t in trs if t.Get("isSolved") == 1.0)
+        return {"lens": st, "trackers_total": len(trs), "trackers_solved": solved,
+                "version": h.Version(), "fps": h.Shots()[0].Get("rate"),
+                "plate_seq": h.Shots()[0].Get("nm"), "axis_mode": h.Scene().Get("axisMode")}
+    info = bridge.call(pre)
+    for sub in ("", "camera", "nuke"):
+        os.makedirs(os.path.join(root, sub), exist_ok=True)
+    files = {
+        "sni": os.path.join(root, f"{shot}_track_{v}.sni"),
+        "layout_abc": os.path.join(root, "camera", f"{shot}_layout_{v}.abc"),
+        "blender_py": os.path.join(root, "camera", f"{shot}_cam_{v}_blender.py"),
+        "nuke_nk": os.path.join(root, "nuke", f"{shot}_track_{v}.nk"),
+    }
+    manifest: dict = {"status": "failed", "shot": shot, "version": v,
+                      "created": datetime.datetime.now().isoformat(timespec="seconds"),
+                      "syntheyes": info["version"], "folder": root}
+    step = "start"
+
+    def rel(p):
+        return os.path.relpath(p, root).replace("\\", "/")
+    try:
+        step = "cones"
+        cone_res = bridge.call(lambda h: None if any(
+            str(m.Get("nm")).startswith(CONE_PREFIX) for m in h.Meshes()) else _add_cones(
+            h, cones, None, "", 0.0, 0.0, True, 12, True, 500, "MCP add layout cones"))
+        step = "save scene (before exports)"
+        # an unsaved scene makes some exporters ask "use auto-save?"; also gives
+        # the exporters a scene name next to the delivery
+        sv = save_scene(files["sni"], overwrite=True)
+        if not sv.get("saved"):
+            raise BridgeError(f"saving the scene failed: {sv}")
+        step = "layout alembic"
+        abc = export_layout_alembic(files["layout_abc"], cones=cones, overwrite=True)
+        if not abc.get("written") or not abc.get("restored"):
+            raise BridgeError(f"layout Alembic failed: {abc}")
+        step = "nuke export"
+        nk = bridge.call(lambda h: _export_with_options(
+            h, "Nuke (Current)", files["nuke_nk"], dict(NUKE_TRACK_OPTIONS),
+            optional=frozenset({"Remove Lens Workflow:"})))
+        if not nk.get("written"):
+            raise BridgeError(f"Nuke export failed: {nk}")
+        step = "blender export"
+        bl = export("Blender (Python)", files["blender_py"], options={})
+        if not bl.get("written"):
+            raise BridgeError(f"Blender export failed: {bl}")
+        step = "save scene"
+        sv = save_scene(files["sni"], overwrite=True)
+        if not sv.get("saved") and bridge.call(lambda h: h.HasChanged()):
+            raise BridgeError(f"saving the scene failed: {sv}")
+        step = "manifest"
+        nkf = _parse_nk(files["nuke_nk"])
+        lens = info["lens"]
+        distorted = bool(lens["prep_changed"])
+        rw, rh = lens["output_resolution"]
+        picked = (cone_res or {}).get("picked") or abc.get("cones_added", {}).get("picked")
+        manifest.update({
+            "status": "complete",
+            "plate": {"sequence": nkf.get("plate_file") or info["plate_seq"],
+                      "resolution": lens["plate_resolution"],
+                      "frames": [nkf.get("first_frame"), nkf.get("last_frame")],
+                      "fps": info["fps"], "fps_ratio": _fps_ratio(info["fps"])},
+            "camera": {"render_resolution": [rw, rh],
+                       "focal_mm": nkf.get("focal_mm"),     # for this sensor width
+                       "sensor_mm": [lens["back_plate_mm"],
+                                     round(lens["back_plate_mm"] * rh / rw, 6)],
+                       "fov_deg": lens["fov"],
+                       "alembic_axis": "Y-up (Blender's importer converts to Z-up)",
+                       "syntheyes_axis": {0: "Z-up", 1: "Y-up", 2: "Y-up-left"}.get(
+                           int(info["axis_mode"] or 0), str(info["axis_mode"])),
+                       "units": "SynthEyes scene units (whatever scale the solve was set to)"},
+            "lens": {"distorted": distorted,
+                     "workflow": "two_pass (Redistorted(2))" if distorted else None,
+                     "overscan": lens["overscan"],
+                     "nuke": ("nuke .nk holds LensDistortion2 Undistort/Redistort ("
+                              + ", ".join(sorted(set(nkf["lens_nodes"]))) + ")")
+                     if nkf["lens_nodes"] else "no lens nodes (undistorted plate)",
+                     "prelens_sni": rel(prelens) if os.path.exists(prelens) else None},
+            "solve": {"rmserr_hpix": lens["rmserr"], "trackers_solved": info["trackers_solved"],
+                      "trackers_total": info["trackers_total"]},
+            "cones": {"names": abc.get("cones"), "picked": picked,
+                      "median_error_hpix": (sorted(p["errorHpix"] for p in picked)[len(picked) // 2]
+                                            if picked else None),
+                      "tip": "on the solved point, opening up"},
+            "files": {"note": "paths are relative to this manifest's folder",
+                      "sni": rel(files["sni"]),
+                      "layout_abc": {"path": rel(files["layout_abc"]), "primary": True,
+                                     "contains": "camera + cone_* meshes only"},
+                      "nuke_nk": rel(files["nuke_nk"]),
+                      "blender_py": {"path": rel(files["blender_py"]), "primary": False,
+                                     "known_issues": ["background image points at the original "
+                                                      "(distorted) plate",
+                                                      "background image_user frame_start is 1"]}},
+            "layout_instructions": [
+                f"Set the Blender scene to {_fps_ratio(info['fps'])} fps "
+                "(Alembic time is in seconds; a wrong rate drifts the camera).",
+                f"Render resolution {rw}x{rh}"
+                + (f" (overscan {lens['overscan']}x of the {lens['plate_resolution'][0]}x"
+                   f"{lens['plate_resolution'][1]} plate)" if distorted else "") + ".",
+                f"Frames {nkf.get('first_frame')}-{nkf.get('last_frame')} (plate numbering).",
+                "Use the undistorted PNG plates (step 6) as the camera background"
+                if distorted else "Use the plate (PNG sequence from step 6) as the background",
+            ],
+        })
+        if abc.get("warning") or (cone_res or {}).get("warning"):
+            manifest["warnings"] = [abc.get("warning") or cone_res.get("warning")]
+    except Exception as e:
+        manifest.update({"status": "failed", "failed_step": step, "error": _err(e)})
+        raise BridgeError(f"deliver_track stopped at '{step}': {_err(e)} "
+                          f"(see {os.path.join(root, 'manifest.json')})") from e
+    finally:
+        with open(os.path.join(root, "manifest.json"), "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2)
+    return {"status": "complete", "folder": root, "manifest": os.path.join(root, "manifest.json"),
+            "files": {k: os.path.basename(p) for k, p in files.items()},
+            "summary": {k: manifest[k] for k in ("plate", "camera", "lens", "solve")},
+            "cones": manifest["cones"]["names"], "warnings": manifest.get("warnings", [])}
 
 
 @mcp.tool()

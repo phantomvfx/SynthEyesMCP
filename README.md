@@ -56,6 +56,7 @@ After a SynthEyes upgrade, re-copy SyPy3 (same `Copy-Item` as above) and update 
 | Scene | `scene_summary`, `list_objects`, `new_scene_and_shot`, `add_shot`, `open_scene`, `save_scene` |
 | Data | `get_attr`, `get_attr_frames`, `set_attr` (undoable) |
 | Solve cleanup | `prune_trackers` (delete trackers over an `errorHpix` threshold; dry-run by default, capped, one undo step) |
+| Delivery | `deliver_track` (one call: versioned folder with the final `.sni`, layout Alembic, Nuke `.nk`, Blender backup and a `manifest.json` contract), `lens_state`, `apply_lens_workflow` (two-pass Lens Workflow with guards: saves the pre-lens scene first, verifies the result) |
 | Layout | `export_layout_alembic` (the hand-off: one Alembic with only the camera + layout cones; picks 12 cones itself if none exist), `add_layout_cones` (automatic choice of well-solved, spread-out trackers, or by name/all; tip on the point, auto-sized) |
 | Actions & dialogs | `list_actions`, `run_action`, `popup_info`, `popup_click`, `set_dialog_value` (text, numbers, checkboxes, dropdowns, file-dialog names), `set_ui` |
 | Output | `export` (waits for the file), `save_scene`, `save_image_sequence` (undistorted/processed frames as PNG/EXR/JPG/...; waits, verifies count) |

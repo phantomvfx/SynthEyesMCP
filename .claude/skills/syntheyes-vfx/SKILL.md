@@ -219,6 +219,14 @@ Workflow **[verified]** (SynthEyes 2026.2):
 the Lens Workflow script first"), so a distorted shot goes through the
 **Redistorted(2)** (two-pass) lens workflow before the Blender export:
 
+**Use `apply_lens_workflow(save_before=".../v001/<shot>_track_v001_prelens.sni")`**:
+it does steps 1-2 below with guards (refuses without solver distortion, if a
+workflow already ran, if cones exist, with a dialog open), then checks the
+result (no crash warning, distortion 0, output bigger than the plate, `rmserr`
+unchanged) and returns before/after values. First decide the distortion is
+real (lens grid, known lens, clear solve gain): the tool can't tell noise from
+a real lens. `lens_state` shows where the distortion is now. **[verified]**
+
 1. Save `<shot>_track_v001.sni` (solved, lens parameters solved, before the
    workflow).
 2. Lens Workflow with 1001 Undistorted(1) = false, **1002 Redistorted(2) =
@@ -256,7 +264,53 @@ the Lens Workflow script first"), so a distorted shot goes through the
 5. Undistorted shot (no distortion solved): skip the workflow; every export
    above uses the plate as is; PNGs are still delivered.
 
+### Tracking delivery: `deliver_track` (one call) **[verified]**
+
+After a solve that passed QC (and, for a distorted shot, after
+`apply_lens_workflow`):
+
+`deliver_track(project_root, shot, version=1)` writes
+
+```
+<project_root>/shots/<shot>/track/v001/
+  <shot>_track_v001.sni              final scene, with the cones
+  <shot>_track_v001_prelens.sni      distorted shots only (from apply_lens_workflow)
+  camera/<shot>_layout_v001.abc      PRIMARY: camera + 12 cone_* meshes
+  camera/<shot>_cam_v001_blender.py  backup only (background = distorted plate)
+  nuke/<shot>_track_v001.nk          camera (+ LensDistortion2 un/redistort)
+  manifest.json                      written LAST
+```
+
+It refuses while the solver still holds distortion (the error says what to
+do), refuses a non-empty version folder unless `overwrite=true` (use the next
+version instead), adds 12 cones if none exist, and stops at the first failing
+step. Nuke options used: Match frames, LensDistort node, solver distortion
+allowed, Remove Lens Workflow "None", no meshes/screens, trackers as Axis cloud.
+
+**`manifest.json` is the contract** for the comp and layout steps. Read it,
+don't guess:
+- `status`: "complete", or "failed" with `failed_step` and `error`. A folder
+  without a complete manifest is not a delivery.
+- `plate`: sequence path, `resolution` (source), `frames` (plate numbers, e.g.
+  [1001, 1179]), `fps` and `fps_ratio` ("24/1.001").
+- `camera`: `render_resolution` (overscan size for distorted shots),
+  `focal_mm`, `sensor_mm` [w, h] (they go together), `fov_deg`, axes, units.
+- `lens`: `distorted`, `workflow`, `overscan` (e.g. 1.5), the Nuke lens node
+  preset, `prelens_sni`.
+- `solve`: `rmserr_hpix`, trackers solved/total. `cones`: names, `picked`
+  (why each), `median_error_hpix`.
+- `files`: relative to the manifest folder, `primary` flags, known issues.
+- `layout_instructions`: lines to pass on as is (fps, resolution, frames,
+  which background to use). `warnings` if any.
+
+Verified on the rooftop shot both ways: undistorted (e2e real-plate run) and
+distorted (lens-test `.sni` -> `apply_lens_workflow` -> `deliver_track`;
+delivered Alembic in headless Blender at 3072x1620, 23.976 fps: 12 cones,
+mean 0.13 px, max 0.34 px).
+
 ### Layout hand-off: ONE Alembic with the camera + 12 cones **[verified]**
+
+(`deliver_track` does this for you; use it alone only for a one-off.)
 
 This is the camera deliverable for the Blender layout. On the FINAL scene
 (the two-pass scene for a distorted shot), run:
@@ -402,7 +456,9 @@ close it.
 ## Tool cheat sheet
 
 `status` · `launch` · `scene_summary` · `list_objects` · `get_attr` ·
-`get_attr_frames` · `set_attr` · `prune_trackers` · `add_layout_cones` · `export_layout_alembic` · `list_actions` · `run_action` · `popup_info` ·
+`get_attr_frames` · `set_attr` · `prune_trackers` · `lens_state` ·
+`apply_lens_workflow` · `deliver_track` · `add_layout_cones` ·
+`export_layout_alembic` · `list_actions` · `run_action` · `popup_info` ·
 `popup_click` · `new_scene_and_shot` · `add_shot` · `open_scene` ·
 `save_scene` · `export` · `set_ui` · `run_python` · `disconnect` ·
 `close_syntheyes`. `run_python` has `hlev` (SyPy3 SyLevel), `undo(title)` and

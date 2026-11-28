@@ -256,6 +256,34 @@ the Lens Workflow script first"), so a distorted shot goes through the
 5. Undistorted shot (no distortion solved): skip the workflow; every export
    above uses the plate as is; PNGs are still delivered.
 
+### Layout cones (markers for the Blender layout) **[verified]**
+
+On the FINAL scene (after any lens workflow, before export):
+`add_layout_cones()` puts one cone mesh per solved camera tracker, named
+`cone_<tracker>`. The mesh pivot (the cone's tip) sits exactly on the solved
+point, and the cone opens up along the scene's up axis (Z-up by default), so
+ground contacts and heights read clearly in layout.
+- **Size:** automatic, 2.5% of the median camera-to-point distance; it was
+  1.15 units tall on the rooftop. Set `size` for a fixed height.
+- **Filtering:** `max_error_hpix` drops weak points; `trackers=[...]` picks
+  points by name. `replace=true` (the default) swaps out an earlier set.
+- **Undo:** the whole add is one undo step.
+- **Not supported:** trackers on moving objects are refused for now.
+
+Save, then export. The cones travel with `Blender (Python)`, `Alembic 1.5+`
+and `Filmbox FBX` in the camera's coordinates.
+
+Verified on the rooftop two-pass scene: 62 cones were added in 0.8 s. In
+Blender each cone tip, seen through the exported camera, lands on its
+SynthEyes 2D track (132 samples over 3 frames, mean 0.19 px, max 0.76 px at
+3072x1620). Re-run the check with `tests/blender_check_cones.py`: headless
+Blender, never the artist's open session.
+
+The Alembic exporter also has its own "Create trackers chisels" option, which
+puts small inverted pyramids at every tracker in Alembic only. The cones are
+preferred because they are named per tracker, show up in SynthEyes for QC, and
+go out with every exporter.
+
 ### Dialog fields in general
 
 `popup_info` lists controls with ids and enabled flags; `set_dialog_value(
@@ -323,8 +351,11 @@ close it.
   action clicks are not part of those undo blocks.
 - Unknown attribute names silently read as `null`. A surprising `null` usually
   means a typo: check `list_actions` or the Sizzle manual's attribute names.
-- If a call fails with "connection lost", SynthEyes was closed or crashed:
-  `status`, then `launch`. Do not loop retries.
+- If a call fails with "connection lost", SynthEyes was closed or crashed.
+  Run `status`, which shows `lost` if the process died. Every other tool then
+  refuses on purpose, so nothing runs on a fresh empty scene. Tell the artist
+  that unsaved work is gone, then `launch` and `open_scene` the last saved
+  `.sni`. Do not loop retries.
 - **"SynthEyes Imminent Crash"**: `status` shows `crash_warning`, and save,
   export, open/new scene, `run_action` and `save_image_sequence` refuse. Do not
   click the dialog; tell the artist what was running and the last good `.sni`.

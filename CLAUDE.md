@@ -72,6 +72,16 @@ opening an image sequence makes SynthEyes write an `.ifl` beside the images.
   both patched in `bridge.py`, covered offline by `tests/test_sync.py`.
 - SynthEyes deletes an existing export target if the export is cancelled after
   its file dialog; `_export_with_options` backs it up and restores it.
+- Use the SyPy methods `obj.Trackers()`, `hlev.Meshes()`, `hlev.Cameras()`.
+  `cam.Call("Trackers")` (Sizzle call by that name) hangs SynthEyes or crashes
+  it.
+- Meshes: `hlev.CreateNew("MESH")`, then `Call("SetVtx", i, [x,y,z])` and
+  `Call("SetFace", i, [a,b,c])`, both 1-based (write n+1 to append), then
+  `Call("UpdateVtxs")`. Position with `Set("trans", SyTrans([x,y,z]))`.
+  `.typeno` + `Regenerate()` builds primitives, but `.kind` stays "Custom".
+- After SynthEyes dies, `bridge.lost` is set and `call()` refuses to
+  auto-launch until the `launch` tool clears it. Before this, the next call
+  started an empty SynthEyes and exports "succeeded" on nothing.
 - `Popup()` also reports progress dialogs ("Computing Blips", has a Stop
   button): poll, don't click Stop.
 - Button names in dialogs include `&` accelerators; `popup_click` normalizes.

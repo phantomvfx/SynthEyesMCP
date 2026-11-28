@@ -226,6 +226,10 @@ def status() -> dict:
         "port": bridge.port or None,
         "survives_server_exit": bridge.detached,
     }
+    if bridge.lost and not info["connected"]:
+        info["lost"] = bridge.lost
+        info["hint"] = ("unsaved work in that instance is gone; call launch, then "
+                        "open_scene the last saved .sni")
     if not info["connected"]:
         return info
 
@@ -257,9 +261,15 @@ def launch(scene_file: str = "") -> dict:
     """Start SynthEyes (or reattach to the one this server started).
 
     scene_file: optional .sni (or movie/image) to open on startup.
-    """
+    After SynthEyes crashed or was killed, other tools refuse until this is
+    called (so nothing runs on a fresh empty scene by accident)."""
+    was_lost = bridge.lost
+    bridge.acknowledge_loss()
     bridge.launch(scene_file)
-    return status()
+    st = status()
+    if was_lost:
+        st["previous_instance"] = was_lost
+    return st
 
 
 @mcp.tool()
@@ -480,6 +490,138 @@ def prune_trackers(max_error_hpix: float, object: str = "",
                 h.Delete(t)
         return {**res, "deleted": n, "trackers_left": len(host.Trackers()),
                 "next": "re-solve (Any/Go!) and re-check rmserr"}
+    return bridge.call(q)
+
+
+CONE_PREFIX = "cone_"
+
+
+def _cone_geometry(height: float, radius: float, segs: int, up: int, tip_down: bool):
+    """Vertices (mesh-local, tip at the origin) and 1-based triangles of a
+    closed cone whose axis is coordinate `up` (2 = Z-up, 1 = Y-up)."""
+    import math
+    a1, a2 = [i for i in range(3) if i != up]
+    hh = height if tip_down else -height          # base above (tip down) or below
+
+    def v(u, w, hgt):
+        p = [0.0, 0.0, 0.0]
+        p[a1], p[a2], p[up] = u, w, hgt
+        return p
+    verts = [v(0, 0, 0), v(0, 0, hh)]               # 1 tip, 2 base centre
+    for i in range(segs):
+        ang = 2 * math.pi * i / segs
+        verts.append(v(radius * math.cos(ang), radius * math.sin(ang), hh))
+    faces = []
+    for i in range(segs):
+        a, b = 3 + i, 3 + (i + 1) % segs
+        faces.append([1, b, a] if tip_down else [1, a, b])     # side
+        faces.append([2, a, b] if tip_down else [2, b, a])     # base cap
+    return verts, faces
+
+
+@mcp.tool()
+def add_layout_cones(trackers: Optional[list[str]] = None, object: str = "",
+                     max_error_hpix: float = 0.0, size: float = 0.0,
+                     tip_down: bool = True, segments: int = 12,
+                     replace: bool = True, max_count: int = 500,
+                     undo_title: str = "") -> dict:
+    """Put a small cone mesh on solved trackers, as layout markers that travel
+    with every export (Blender, Alembic, FBX...) in the camera's coordinates.
+
+    One mesh per tracker, named "cone_<tracker>", placed at the tracker's
+    solved 3D position (mesh pivot = the point). tip_down=True: the cone's tip
+    touches the point and it opens upward along the scene's up axis (Z for the
+    default Z-up scene, Y for Y-up), so ground contact points read clearly.
+    trackers: names to use (default: every solved tracker of the camera, or of
+    `object`). max_error_hpix > 0 skips trackers with a larger errorHpix.
+    size: cone height in scene units; 0 = automatic (2.5% of the median
+    camera-to-point distance; radius = 0.35 x height). replace=True first
+    deletes cones (meshes named cone_*) made earlier. One undo block. Run it on
+    the FINAL scene (after any lens workflow), then save and export.
+    Camera trackers only (moving-object trackers are refused for now)."""
+    if not 3 <= segments <= 64:
+        raise BridgeError("segments must be 3..64")
+    title = undo_title or "MCP add layout cones"
+
+    def q(h):
+        import statistics
+        from SyPy3 import sytrans
+        if object:
+            host = h.FindObjByName(object)
+            if host is None:
+                raise BridgeError(f"no camera/object named {object!r}")
+        else:
+            cams = h.Cameras()
+            if not cams:
+                raise BridgeError("no camera in the scene")
+            host = cams[0]
+        is_cam = (not object) or any(c.Get("nm") == host.Get("nm") for c in h.Cameras())
+        if not is_cam:
+            raise BridgeError("cones on moving-object trackers are not supported yet "
+                              "(only camera trackers, which are in world space)")
+        trs = host.Trackers()
+        by_name = {t.Get("nm"): t for t in trs}
+        if trackers:
+            missing = [n for n in trackers if n not in by_name]
+            if missing:
+                raise BridgeError(f"no tracker(s) {missing[:10]} on {host.Get('nm')!r}")
+            pick = [by_name[n] for n in trackers]
+        else:
+            pick = trs
+        chosen, skipped = [], {"unsolved": 0, "over_error": 0}
+        for t in pick:
+            if t.Get("isSolved") != 1.0:
+                skipped["unsolved"] += 1
+                continue
+            if max_error_hpix > 0:
+                e = t.Get("errorHpix")
+                if isinstance(e, (int, float)) and e > max_error_hpix:
+                    skipped["over_error"] += 1
+                    continue
+            chosen.append((t.Get("nm"), t.Get("wvec")))     # camera trackers: world
+        if not chosen:
+            raise BridgeError(f"no solved trackers to mark (skipped: {skipped})")
+        if len(chosen) > max_count:
+            raise BridgeError(f"{len(chosen)} trackers > max_count {max_count}; pass "
+                              "`trackers` or max_error_hpix, or raise max_count")
+        axis_mode = int(h.Scene().Get("axisMode") or 0)
+        up = 2 if axis_mode == 0 else 1
+        height = float(size)
+        if height <= 0:
+            cam = h.Cameras()[0]
+            a, b = int(h.AnimStart()), int(h.AnimEnd())
+            frames = sorted({a, b, (a + b) // 2, a + (b - a) // 4, a + 3 * (b - a) // 4})
+            cps = [cam.GetF(f, "trans").Pos() for f in frames]
+            d = [min(sum((p[i] - c[i]) ** 2 for i in range(3)) ** 0.5 for c in cps)
+                 for _, p in chosen]
+            height = 0.025 * statistics.median(d)
+            if not height > 0:
+                height = 1.0
+        radius = 0.35 * height
+        verts, faces = _cone_geometry(height, radius, segments, up, tip_down)
+        removed = 0
+        made = []
+        with Bridge.undo(h, title):
+            if replace:
+                for m in list(h.Meshes()):
+                    if str(m.Get("nm")).startswith(CONE_PREFIX):
+                        h.Delete(m)
+                        removed += 1
+            for nm, pos in chosen:
+                m = h.CreateNew("MESH")
+                m.Set("nm", CONE_PREFIX + nm)
+                for i, p in enumerate(verts, 1):
+                    m.Call("SetVtx", i, p)
+                for i, f in enumerate(faces, 1):
+                    m.Call("SetFace", i, f)
+                m.Call("UpdateVtxs")
+                m.Set("trans", sytrans.SyTrans([float(pos[0]), float(pos[1]), float(pos[2])]))
+                made.append(CONE_PREFIX + nm)
+        return {"object": host.Get("nm"), "added": len(made), "removed_old": removed,
+                "skipped": skipped, "height": round(height, 4), "radius": round(radius, 4),
+                "up_axis": "Z" if up == 2 else "Y", "tip_down": tip_down,
+                "names": made[:20], "next": "save_scene, then export (the cones "
+                "go out with Blender (Python), Alembic, FBX)"}
     return bridge.call(q)
 
 

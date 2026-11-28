@@ -238,6 +238,10 @@ class Bridge:
         self.pin = ""
         self.pid = 0
         self.detached = True    # False only if the WMI launch had to fall back
+        # Set when SynthEyes died under us (crash, killed). Until the caller
+        # explicitly launches again, calls refuse instead of silently starting
+        # an EMPTY SynthEyes and letting exports/saves "succeed" on nothing.
+        self.lost: str | None = None
 
     # ---- session state shared across server restarts ----------------------
     # Claude starts a fresh server per session, but SynthEyes (with the
@@ -441,6 +445,11 @@ class Bridge:
             if not self.connected():
                 if not auto_launch:
                     raise BridgeError("not connected to SynthEyes (use launch)")
+                if self.lost:
+                    raise BridgeError(
+                        f"{self.lost}. Its unsaved work is gone. Not starting a new, "
+                        "empty SynthEyes on my own: call `launch` to start one, then "
+                        "open_scene the last saved .sni")
                 self.launch()
             h = self.hlev
             try:
@@ -450,18 +459,34 @@ class Bridge:
                 raise
             except (OSError, ConnectionError, socket.timeout) as e:
                 self._drop()
+                self._note_loss()
                 raise BridgeError(
-                    f"connection to SynthEyes lost ({type(e).__name__}: {e}); "
-                    "call launch to reconnect"
+                    f"connection to SynthEyes lost ({type(e).__name__}: {e})"
+                    + ("; SynthEyes is no longer running" if self.lost else
+                       "; call launch to reconnect")
                 ) from e
             except Exception as e:
                 # SyPy marks the socket closed without raising on EOF.
                 if h.core is None or not h.core.OK():
                     self._drop()
+                    self._note_loss()
                     raise BridgeError(
                         f"SynthEyes closed the connection ({type(e).__name__}: {e})"
                     ) from e
                 raise
+
+    def _note_loss(self) -> None:
+        """After a lost connection: if the process is gone, remember that."""
+        for _ in range(8):                  # a crashing process takes a moment
+            if not self.process_alive():
+                self.lost = (f"SynthEyes (pid {self.pid}) exited unexpectedly "
+                             f"at {time.strftime('%H:%M:%S')} (crash or killed)")
+                self._clear_state()
+                return
+            time.sleep(0.25)
+
+    def acknowledge_loss(self) -> None:
+        self.lost = None
 
     # ---- helpers usable inside call() ------------------------------------
 

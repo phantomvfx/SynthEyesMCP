@@ -64,7 +64,7 @@ async def main():
                       "popup_info", "popup_click", "run_python", "new_scene_and_shot",
                       "open_scene", "export", "disconnect", "close_syntheyes", "set_ui",
                       "save_scene", "prune_trackers", "set_dialog_value",
-                      "save_image_sequence"]:
+                      "save_image_sequence", "add_layout_cones"]:
                 check(f"tool registered: {t}", t in tools)
 
             err, st = await call(s, "status")
@@ -294,6 +294,14 @@ async def main():
             err, v = await call(s, "open_scene", path=os.path.join(exp_dir, "missing.sni"))
             check("open_scene on a missing file is an error", err and "no such file" in str(v), v)
 
+            # add_layout_cones argument / state errors (synthetic scene: nothing solved)
+            err, v = await call(s, "add_layout_cones")
+            check("cones: no solved trackers is an error", err and "no solved trackers" in str(v), v)
+            err, v = await call(s, "add_layout_cones", segments=2)
+            check("cones: segments out of range is an error", err and "segments" in str(v), v)
+            err, v = await call(s, "add_layout_cones", trackers=["NoSuchTracker"])
+            check("cones: unknown tracker name is an error", err and "NoSuchTracker" in str(v), v)
+
             # optional: real auto-track + solve on user-provided footage
             real = os.environ.get("SYN_TEST_PLATE")
             if real:
@@ -342,6 +350,35 @@ async def main():
                                      start=0, end=10, step=5)
                 check("solved camera path readable per frame", not err and len(fr["values"]) == 3
                       and fr["values"][0]["_type"] == "XFM", fr)
+                # layout cones on the real solve
+                n_solved = sum(1 for it in tl2["items"] if it["isSolved"] == 1.0)
+                err, v = await call(s, "add_layout_cones")
+                check("cones: one per solved tracker, auto size > 0",
+                      not err and v["added"] == n_solved and v["height"] > 0 and v["removed_old"] == 0, (v, n_solved))
+                errs = sorted(it["errorHpix"] for it in tl2["items"] if it["isSolved"] == 1.0)
+                thr = errs[len(errs) // 2]                      # median of this solve
+                keep = sum(1 for e in errs if e <= thr)
+                err, v2 = await call(s, "add_layout_cones", max_error_hpix=thr)
+                check("cones: replace removes the earlier set and filters by error",
+                      not err and v2["removed_old"] == n_solved and v2["added"] == keep, (v2, keep, thr))
+                if err:
+                    v2 = {"added": -1}
+                err, mv = await call(s, "run_python", code="[m.Get('nm') for m in hlev.Meshes()]")
+                cones = [n for n in mv["result"] if n.startswith("cone_")]
+                check("cones: meshes in the scene match", len(cones) == v2["added"], len(cones))
+                err, mv = await call(s, "run_python",
+                                     code="m=[m for m in hlev.Meshes() if m.Get('nm').startswith('cone_')][0]\n"
+                                          "t=hlev.Cameras()[0].Trackers()\n"
+                                          "w=[x for x in t if 'cone_'+x.Get('nm')==m.Get('nm')][0].Get('wvec')\n"
+                                          "[m.Get('trans').Pos(), w, m.Get('nVertex'), m.Get('nFace')]")
+                pos, w, nv, nf = mv["result"]
+                check("cones: pivot sits on the tracker's solved point, closed 12-seg cone",
+                      max(abs(a - b) for a, b in zip(pos, w)) < 1e-6 and nv == 14 and nf == 24, mv["result"])
+                abc = os.path.join(tempfile.gettempdir(), "syn_mcp_e2e_cones.abc")
+                err, v = await call(s, "export", export_type="Alembic 1.5+", export_file=abc, options={})
+                check("cones go out with the Alembic export",
+                      not err and v.get("written") and open(abc, "rb").read().count(b"cone_") >= len(cones), v)
+                os.remove(abc)
                 # exports: exporter names are the File>Export titles
                 for typ, fn in [("Plain Camera Path", "cam.txt"), ("Nuke (Current)", "shot.nk")]:
                     ep = os.path.join(tempfile.gettempdir(), "syn_mcp_e2e_" + fn)
@@ -374,9 +411,18 @@ async def main():
             check("call after SynthEyes killed fails fast with a clear error",
                   err and time.time() - t0 < 20 and ("lost" in str(v) or "closed" in str(v)), (err, v))
             err2, st = await call(s, "status")
-            check("status reports truthfully after loss", not err2 and isinstance(st.get("connected"), bool), st)
+            check("status reports truthfully after loss",
+                  not err2 and st.get("connected") is False and "exited unexpectedly" in str(st.get("lost")), st)
             err3, v3 = await call(s, "scene_summary")
-            check("recovers: relaunches and answers", not err3 and "shots" in v3, v3)
+            check("after a crash, tools refuse instead of auto-launching an empty SynthEyes",
+                  err3 and "call `launch`" in str(v3), v3)
+            r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq SynthEyes64.exe"], capture_output=True, text=True)
+            check("no SynthEyes was started behind our back", "SynthEyes64.exe" not in r.stdout)
+            err4, v4 = await call(s, "launch")
+            check("explicit launch recovers and reports the lost instance",
+                  not err4 and v4.get("connected") is True and "exited" in str(v4.get("previous_instance")), v4)
+            err3, v3 = await call(s, "scene_summary")
+            check("recovers: answers after launch", not err3 and "shots" in v3, v3)
             check("one SynthEyes after recovery", len(syn_pids()) == 1, syn_pids())
 
             err, v = await call(s, "close_syntheyes", discard_changes=True)

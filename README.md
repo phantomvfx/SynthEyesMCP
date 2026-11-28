@@ -56,6 +56,7 @@ After a SynthEyes upgrade, re-copy SyPy3 (same `Copy-Item` as above) and update 
 | Scene | `scene_summary`, `list_objects`, `new_scene_and_shot`, `add_shot`, `open_scene`, `save_scene` |
 | Data | `get_attr`, `get_attr_frames`, `set_attr` (undoable) |
 | Solve cleanup | `prune_trackers` (delete trackers over an `errorHpix` threshold; dry-run by default, capped, one undo step) |
+| Layout | `add_layout_cones` (a named cone mesh on every solved tracker, tip on the point, auto-sized; exported with Blender/Alembic/FBX) |
 | Actions & dialogs | `list_actions`, `run_action`, `popup_info`, `popup_click`, `set_dialog_value` (text, numbers, checkboxes, dropdowns, file-dialog names), `set_ui` |
 | Output | `export` (waits for the file), `save_scene`, `save_image_sequence` (undistorted/processed frames as PNG/EXR/JPG/...; waits, verifies count) |
 | Escape hatch | `run_python` (live `hlev`, persistent namespace, optional undo block) |
@@ -141,6 +142,9 @@ cleanliness, errors, dialogs, save, export, kill/recover).
 `test_lifecycle.py` proves SynthEyes survives the server exiting or being
 killed and that the next server reattaches to the same instance and scene.
 `tests\make_footage.py` regenerates a tiny synthetic plate in `tests\data`.
+`tests\blender_check_cones.py` (run in headless Blender) loads a `Blender
+(Python)` export and checks every `cone_*` tip projects onto its SynthEyes 2D
+track, given a JSON of tracker `u,v` per frame.
 
 ## Layout
 

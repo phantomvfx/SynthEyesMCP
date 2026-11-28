@@ -1599,6 +1599,27 @@ def apply_lens_workflow(save_before: str, overwrite: bool = False) -> dict:
 
 # ------------------------------------------------------------ delivery
 
+def _solve_grade(rmserr, solved, total) -> dict:
+    """Solve quality from the skill's rules of thumb (not SynthEyes limits; the
+    show's tolerance wins): rmserr <= 1 hpix good, <= 2 review, above: fix."""
+    rule = "rules of thumb: rmserr <= 1 hpix good, 1-2 review, > 2 fix before layout"
+    if not isinstance(rmserr, (int, float)):
+        return {"grade": "unknown", "grade_rule": rule,
+                "warning": "solve error unknown: check the solve before layout"}
+    grade = "good" if rmserr <= 1.0 else "review" if rmserr <= 2.0 else "fix"
+    out = {"grade": grade, "grade_rule": rule}
+    unsolved = (total - solved) / total if total else 0.0
+    if grade == "good" and unsolved > 0.2:
+        out["grade"] = grade = "review"
+    if grade == "review":
+        out["warning"] = (f"solve needs a look: rmserr {rmserr:.2f} hpix, "
+                          f"{solved}/{total} trackers solved")
+    elif grade == "fix":
+        out["warning"] = (f"solve is NOT layout quality: rmserr {rmserr:.2f} hpix "
+                          "(> 2); fix the track before layout")
+    return out
+
+
 def _fps_ratio(rate) -> str:
     if not isinstance(rate, (int, float)) or rate <= 0:
         return "unknown"
@@ -1700,6 +1721,7 @@ def deliver_track(project_root: str, shot: str, version: int = 1,
         trs = cams[0].Trackers()
         solved = sum(1 for t in trs if t.Get("isSolved") == 1.0)
         return {"lens": st, "trackers_total": len(trs), "trackers_solved": solved,
+                "camera_name": cams[0].Get("nm"),
                 "version": h.Version(), "fps": h.Shots()[0].Get("rate"),
                 "plate_seq": h.Shots()[0].Get("nm"), "axis_mode": h.Scene().Get("axisMode")}
     info = bridge.call(pre)
@@ -1770,7 +1792,7 @@ def deliver_track(project_root: str, shot: str, version: int = 1,
                       "resolution": lens["plate_resolution"],
                       "frames": [nkf.get("first_frame"), nkf.get("last_frame")],
                       "fps": info["fps"], "fps_ratio": _fps_ratio(info["fps"])},
-            "camera": {"render_resolution": [rw, rh],
+            "camera": {"name": info["camera_name"], "render_resolution": [rw, rh],
                        "focal_mm": nkf.get("focal_mm"),     # for this sensor width
                        "sensor_mm": [lens["back_plate_mm"],
                                      round(lens["back_plate_mm"] * rh / rw, 6)],
@@ -1786,9 +1808,14 @@ def deliver_track(project_root: str, shot: str, version: int = 1,
                               + ", ".join(sorted(set(nkf["lens_nodes"]))) + ")")
                      if nkf["lens_nodes"] else "no lens nodes (undistorted plate)",
                      "prelens_sni": rel(prelens) if os.path.exists(prelens) else None},
-            "solve": {"rmserr_hpix": lens["rmserr"], "trackers_solved": info["trackers_solved"],
-                      "trackers_total": info["trackers_total"]},
+            "solve": dict({"rmserr_hpix": lens["rmserr"],
+                           "trackers_solved": info["trackers_solved"],
+                           "trackers_total": info["trackers_total"]},
+                          **_solve_grade(lens["rmserr"], info["trackers_solved"],
+                                         info["trackers_total"])),
             "cones": {"names": abc.get("cones"), "picked": picked,
+                      "height": (cone_res or {}).get("height")
+                      or (abc.get("cones_added") or {}).get("height"),
                       "median_error_hpix": (sorted(p["errorHpix"] for p in picked)[len(picked) // 2]
                                             if picked else None),
                       "tip": "on the solved point, opening up"},
@@ -1812,8 +1839,10 @@ def deliver_track(project_root: str, shot: str, version: int = 1,
                 if distorted else "Use the plate (PNG sequence from step 6) as the background",
             ],
         })
-        if abc.get("warning") or (cone_res or {}).get("warning"):
-            manifest["warnings"] = [abc.get("warning") or cone_res.get("warning")]
+        warns = [w for w in (abc.get("warning"), (cone_res or {}).get("warning"),
+                             manifest["solve"].get("warning")) if w]
+        if warns:
+            manifest["warnings"] = list(dict.fromkeys(warns))
     except Exception as e:
         manifest.update({"status": "failed", "failed_step": step, "error": _err(e)})
         raise BridgeError(f"deliver_track stopped at '{step}': {_err(e)} "
@@ -2096,6 +2125,194 @@ def nuke_comp_status(project_root: str, shot: str, track_version: int = 1,
     return {"state": "complete", "comp_nk": p["comp_nk"], "layout_plates": plates,
             "qc": [os.path.join(os.path.dirname(p["qc_path"]), os.path.basename(f)) for f in qc],
             "verify": v}
+
+
+# ------------------------------------------------------------ hand-off note
+
+LAYOUT_SETUP_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   "layout_setup_blender.py")
+
+
+def _handoff_status(man: dict) -> tuple[str, list]:
+    solve = man.get("solve", {})
+    g = solve.get("grade") and solve or dict(solve, **_solve_grade(
+        solve.get("rmserr_hpix"), solve.get("trackers_solved", 0), solve.get("trackers_total", 0)))
+    warns = list(dict.fromkeys([w for w in (man.get("warnings") or []) + [g.get("warning")] if w]))
+    if g["grade"] in ("fix", "unknown"):
+        return "NOT LAYOUT QUALITY", warns
+    return ("READY WITH WARNINGS" if warns else "READY"), warns
+
+
+def _handoff_md(man: dict, comp: Optional[dict], status: str, warns: list, notes: str) -> str:
+    import datetime
+    sh, tv = man["shot"], man["version"]
+    pl, cam, lens, solve = man["plate"], man["camera"], man["lens"], man["solve"]
+    a, b = pl["frames"]
+    w, h = cam["render_resolution"]
+    pw, ph = pl["resolution"]
+    lp = man["layout_plates"]
+    files = man["files"]
+    num, _, base = pl["fps_ratio"].partition("/")
+    dist = lens["distorted"]
+    grade = solve.get("grade") or _solve_grade(solve.get("rmserr_hpix"), solve.get("trackers_solved", 0),
+                                               solve.get("trackers_total", 0))["grade"]
+    cones = man.get("cones", {})
+    focal = round(cam["focal_mm"], 3) if isinstance(cam.get("focal_mm"), (int, float)) else "?"
+    L = []
+    add = L.append
+    add(f"# {sh} - tracking hand-off ({tv})")
+    add("")
+    add(f"**Status: {status}**  ")
+    add(f"Written {datetime.datetime.now():%Y-%m-%d %H:%M} by the SynthEyes MCP. "
+        "Machine-readable contract: `manifest.json` (same folder). All paths here are "
+        "relative to this folder.")
+    add("")
+    if warns:
+        add("## Warnings")
+        add("")
+        for x in warns:
+            add(f"- {x}")
+        add("")
+    add("## Shot")
+    add("")
+    add("| | |")
+    add("|---|---|")
+    add(f"| Plate | `{pl['sequence']}` (EXR, ACES2065-1) |")
+    add(f"| Frames | {a}-{b} ({b - a + 1} frames, plate numbering) |")
+    add(f"| Frame rate | {pl['fps']:.6g} fps = `{pl['fps_ratio']}` |")
+    add(f"| Plate size | {pw}x{ph} |")
+    add(f"| Render / layout size | **{w}x{h}**" + (f" (overscan {lens['overscan']}x)" if dist else "")
+        + " |")
+    add(f"| Lens | " + (f"distorted; two-pass lens workflow: plates and camera are undistorted "
+                        f"overscan, Nuke redistorts the CG" if dist else "no distortion solved")
+        + " |")
+    add(f"| Camera | `{cam.get('name') or '(first camera in the Alembic)'}`: focal "
+        f"{focal} mm, sensor {cam['sensor_mm'][0]} x {round(cam['sensor_mm'][1], 3)} mm "
+        f"(horizontal), FOV {cam.get('fov_deg', 0):.2f} deg |")
+    add(f"| Solve | rmserr {solve['rmserr_hpix']:.3f} hpix, {solve['trackers_solved']}/"
+        f"{solve['trackers_total']} trackers solved: **{grade}** "
+        f"({solve.get('grade_rule') or _solve_grade(0, 1, 1)['grade_rule']}) |")
+    add("")
+    add("## Files")
+    add("")
+    add(f"- `{files['layout_abc']['path']}`: **use this**. Camera + {len(cones.get('names') or [])} "
+        "cone markers (Alembic, Y-up; Blender converts on import).")
+    add(f"- `{lp['path']}`: **camera background**, {lp['count']} PNGs {lp['frames'][0]}-"
+        f"{lp['frames'][1]}, {lp['resolution'][0]}x{lp['resolution'][1]}"
+        + (", undistorted overscan (same framing as the camera)" if dist else "") + ".")
+    add("- `layout_setup_blender.py`: optional reference setup (below).")
+    add(f"- `{files['nuke_nk']}`: SynthEyes Nuke export (camera" + (", LensDistortion" if dist else "")
+        + ").")
+    if comp:
+        add(f"- `{lp.get('comp_nk')}`: Nuke start comp (v000).")
+    add(f"- `{files['sni']}`: final SynthEyes scene."
+        + (f" `{lens['prelens_sni']}`: scene before the lens workflow." if lens.get("prelens_sni") else ""))
+    add(f"- `{files['blender_py']['path']}`: backup only, **don't use**: "
+        + "; ".join(files["blender_py"].get("known_issues", [])) + ".")
+    add("")
+    add("## Blender setup")
+    add("")
+    add("Either run `layout_setup_blender.py` (adds and sets only; deletes nothing, saves "
+        "nothing), or by hand:")
+    add("")
+    add(f"1. Output > Frame rate: **{num} / {base or 1}** (fps {num}, base {base or 1}). Alembic "
+        "time is in seconds: at the wrong rate the camera drifts off the plate (3.7 px by "
+        "mid-shot at 24 vs 23.976).")
+    add(f"2. Frame range **{a}-{b}**.")
+    add(f"3. Resolution **{w}x{h}**, 100%, pixel aspect 1."
+        + (f" Render CG at this overscan size, never {pw}x{ph}: the Nuke comp redistorts it "
+           "and crops to the plate." if dist else ""))
+    add(f"4. File > Import > Alembic: `{files['layout_abc']['path']}`. Make its camera the "
+        f"scene camera. Keep its lens/sensor: expect focal {focal} mm, sensor "
+        f"width {cam['sensor_mm'][0]} mm.")
+    add(f"5. Camera background: image sequence `{lp['path']}` with Start {a}, Offset {a - 1}, "
+        f"Frames {b - a + 1}, Fit (scene frame N shows file N).")
+    add("6. Scrub: every cone tip should stay on its feature in the background.")
+    add("")
+    add("## Scale, axes, markers")
+    add("")
+    hgt = cones.get("height")
+    add("- Units are SynthEyes scene units: real-world only if the tracking artist set a "
+        "coordinate system. Cones are 2.5% of the median camera distance tall"
+        + (f" ({hgt:.4g} units)" if isinstance(hgt, (int, float)) else "")
+        + ", which gives a feel for the scale.")
+    add(f"- SynthEyes axis mode: {cam.get('syntheyes_axis')}; the Alembic is Y-up and Blender "
+        "imports it Z-up.")
+    add("- Cones (`cone_<tracker>`): tip on the solved 3D point, opening up the scene's up "
+        "axis; chosen automatically as well-solved, long-lived and spread out. Markers only: "
+        "the setup script puts them in `SynthEyes_cones` with render off.")
+    if cones.get("picked"):
+        add(f"- Cone trackers' median error {cones.get('median_error_hpix')} hpix.")
+    add("")
+    add("## Colour")
+    add("")
+    add(f"- Layout PNGs: {lp['colorspace']}, {lp.get('bit_depth', 8)} bit. Display-referred, "
+        "for viewing and framing only, **not** lighting reference.")
+    add("- Plate EXRs: ACES2065-1 (scene-linear). Use those for lighting or comp.")
+    add("")
+    if comp:
+        add("## Nuke comp (v000)")
+        add("")
+        add(f"- `{lp.get('comp_nk')}`: OCIO `{comp.get('ocio_config')}`, Read = ACES2065-1, Root "
+            f"{comp['root']['format'][0]}x{comp['root']['format'][1]}, {a}-{b}.")
+        add("- `Write_comp_exr`: final output, ACES2065-1 EXR at plate size; not rendered. It is "
+            "a clean plate until CG goes in (SynthEyes' cube merge is disabled).")
+        add("- `Write_layout_png` / `Write_qc_png`: disabled after delivery.")
+        add(f"- Opens in Nuke {comp.get('nuke')} or later; Nuke 16.1 needs the OCIO config "
+            "switched (it ships the ocio-v2.3 variant).")
+        add("")
+    add("## Known issues")
+    add("")
+    add("- FBX camera exports import with the wrong focal length in Blender: use the Alembic.")
+    add("- The SynthEyes Blender .py backup points at the distorted plate and starts at frame 1.")
+    if dist:
+        add("- Nuke vs SynthEyes undistort agree to ~0.15 px median (sub-pixel).")
+    if notes:
+        add("")
+        add("## Notes from tracking")
+        add("")
+        add(notes.strip())
+    add("")
+    return "\n".join(L)
+
+
+@mcp.tool()
+def write_handoff(project_root: str, shot: str, track_version: int = 1,
+                  comp_version: int = 0, notes: str = "", overwrite: bool = False) -> dict:
+    """Last step: write shots/<shot>/track/vNNN/HANDOFF.md for the layout
+    artist / Blender layout skill, plus layout_setup_blender.py (reference
+    setup: fps, range, render size, imports the Alembic, PNG background with
+    matching frame numbers; adds/sets only). Needs a complete deliver_track and
+    complete layout PNGs (build_nuke_comp). The note's status is READY, READY
+    WITH WARNINGS or NOT LAYOUT QUALITY (solve grade + manifest warnings).
+    `notes`: free text from the tracking artist, added at the end. The
+    manifest gets a `handoff` pointer last."""
+    import json
+    import shutil
+    p = _comp_paths(project_root, shot, track_version, comp_version)
+    man = p["manifest"]
+    lp = man.get("layout_plates") or {}
+    if lp.get("status") != "complete":
+        raise BridgeError(f"layout PNG plates are not complete ({lp.get('status') or 'missing'}): "
+                          "run build_nuke_comp and wait for nuke_comp_status = complete")
+    out = os.path.join(p["track_dir"], "HANDOFF.md")
+    if os.path.exists(out) and not overwrite:
+        raise BridgeError(f"{out} exists; pass overwrite=true to rewrite it")
+    cm = os.path.join(p["comp_dir"], "comp_manifest.json")
+    comp = json.load(open(cm, encoding="utf-8")) if os.path.isfile(cm) else None
+    status, warns = _handoff_status(man)
+    text = _handoff_md(man, comp, status, warns, notes)
+    tmp = out + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, out)
+    shutil.copy2(LAYOUT_SETUP_SCRIPT, os.path.join(p["track_dir"], "layout_setup_blender.py"))
+    man["handoff"] = {"note": "HANDOFF.md", "setup_script": "layout_setup_blender.py",
+                      "status": status}
+    _write_json_atomic(p["manifest_path"], man)
+    return {"handoff": out, "status": status, "warnings": warns,
+            "setup_script": os.path.join(p["track_dir"], "layout_setup_blender.py"),
+            "lines": text.count("\n")}
 
 
 @mcp.tool()

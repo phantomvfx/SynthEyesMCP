@@ -1,6 +1,6 @@
 ---
 name: syntheyes-vfx
-description: Use when tracking, matchmoving or solving a shot in SynthEyes through the `syntheyes` MCP (tools like mcp__syntheyes__status, new_scene_and_shot, run_action, export). Covers the VFX production workflow from plate intake to auto-track, solve QC, cleanup, save and export to Nuke/Maya/Blender/Alembic/FBX, plus dialog handling and safety rules. Triggers on "track this plate", "solve the camera", "matchmove", "SynthEyes", "export the camera to Nuke".
+description: Use when tracking, matchmoving or solving a shot in SynthEyes through the `syntheyes` MCP (tools like mcp__syntheyes__status, new_scene_and_shot, run_action, export). Covers the shot pipeline from plate intake to auto-track, solve QC, lens workflow, layout cones, the versioned tracking delivery (Alembic camera, Nuke .nk, manifest), the Nuke v000 comp with ACES PNG layout plates, and the hand-off note for Blender layout; plus exports, dialog handling and safety rules. Triggers on "track this plate", "solve the camera", "matchmove", "SynthEyes", "deliver the track", "hand off to layout", "export the camera to Nuke".
 ---
 
 # SynthEyes matchmove with the `syntheyes` MCP
@@ -13,6 +13,26 @@ unattended.
 Tools are named `mcp__syntheyes__<tool>`. Marked **[verified]** = exercised live
 against SynthEyes 2026.2; **[manual]** = from the SynthEyes manuals but not
 exercised here, so go carefully, use undo blocks, and tell the artist.
+
+## The shot pipeline (follow this order)
+
+The artist gives a shot; you deliver a tracked camera, plates and notes for
+the comp (NukeX) and the Blender layout skill:
+
+1. **Intake**: sections 0-1 (load the plate, ask what is missing).
+2. **Track + solve, QC**: sections 2-4. Know `rmserr` and the worst trackers.
+3. **Lens**: real distortion? `apply_lens_workflow(save_before=...)`
+   (two-pass overscan). No distortion: skip.
+4. **Cones**: automatic, 12, inside `deliver_track` (or `add_layout_cones`).
+5. **Delivery**: `deliver_track(project_root, shot)` -> `shots/<shot>/track/v001/`
+   (final `.sni`, layout Alembic, Nuke `.nk`, `manifest.json`).
+6. **Comp + PNG plates**: `build_nuke_comp(project_root, shot)`, poll
+   `nuke_comp_status` until `complete` (headless Nuke, a few minutes).
+7. **Hand-off**: `write_handoff(project_root, shot, notes="...")` ->
+   `HANDOFF.md` + `layout_setup_blender.py`. Report its status line to the
+   artist: READY / READY WITH WARNINGS / NOT LAYOUT QUALITY.
+
+Each step refuses if the one before it is not done; the error says what to run.
 
 ## 0. Preflight
 
@@ -362,6 +382,37 @@ shots/<shot>/track/v001/plates/<shot>_undist_v001.####.png   (or _plate_
 - Refuses to replace an existing comp or plates without `overwrite=true` (or
   use `comp_version=1`).
 
+### Hand-off note: `write_handoff` **[verified]**
+
+Last step, after `nuke_comp_status` says `complete`:
+`write_handoff(project_root, shot, notes="<anything the layout artist must
+know>")`. It refuses until the PNG plates are complete. It writes into
+`track/v001/`:
+
+- **`HANDOFF.md`**: status line, warnings, shot table (frames, fps ratio,
+  plate and render size, lens, camera focal/sensor, solve grade), files
+  (which to use and which not), exact Blender setup steps, scale/axes/cones,
+  colour (PNGs are display-referred, not lighting reference), the Nuke comp,
+  known issues, your notes. Paths are relative to the note.
+- **`layout_setup_blender.py`**: reference setup that reads `manifest.json`
+  beside it: fps/base, frame range, render size, imports the Alembic, sets
+  its camera active, puts the cones in `SynthEyes_cones` (render off), and
+  puts the PNGs in the camera background (Start = first frame, Offset =
+  first - 1). It adds and sets only: never deletes, never saves.
+- `manifest.json` gets a `handoff` pointer (written last).
+
+**Status:** from the solve grade (skill rules of thumb: `rmserr` <= 1 hpix
+good, 1-2 review, > 2 fix; also review when > 20% trackers are unsolved) plus
+every manifest warning: READY, READY WITH WARNINGS or **NOT LAYOUT QUALITY**.
+`deliver_track` now stores `solve.grade` and `camera.name`; older manifests
+are graded on the fly. Say the status to the artist; don't hand over a NOT
+LAYOUT QUALITY shot as if it were fine.
+
+Verified in headless Blender on both shots (`tests/blender_check_handoff.py`):
+fps, range, size, camera, cones hidden, and scene frames 1001/1090/1179 show
+PNGs 1001/1090/1179. `tests/blender_check_cones.py` run on the setup script's
+scene: cones at 0.13 px mean, 0.34 px max.
+
 ### Layout hand-off: ONE Alembic with the camera + 12 cones **[verified]**
 
 (`deliver_track` does this for you; use it alone only for a one-off.)
@@ -512,7 +563,7 @@ close it.
 `status` · `launch` · `scene_summary` · `list_objects` · `get_attr` ·
 `get_attr_frames` · `set_attr` · `prune_trackers` · `lens_state` ·
 `apply_lens_workflow` · `deliver_track` · `build_nuke_comp` ·
-`nuke_comp_status` · `add_layout_cones` ·
+`nuke_comp_status` · `write_handoff` · `add_layout_cones` ·
 `export_layout_alembic` · `list_actions` · `run_action` · `popup_info` ·
 `popup_click` · `new_scene_and_shot` · `add_shot` · `open_scene` ·
 `save_scene` · `export` · `set_ui` · `run_python` · `disconnect` ·

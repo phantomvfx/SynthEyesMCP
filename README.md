@@ -59,6 +59,7 @@ After a SynthEyes upgrade, re-copy SyPy3 (same `Copy-Item` as above) and update 
 | Solve cleanup | `prune_trackers` (delete trackers over an `errorHpix` threshold; dry-run by default, capped, one undo step) |
 | Delivery | `deliver_track` (one call: versioned folder with the final `.sni`, layout Alembic, Nuke `.nk`, Blender backup and a `manifest.json` contract), `lens_state`, `apply_lens_workflow` (two-pass Lens Workflow with guards: saves the pre-lens scene first, verifies the result) |
 | Comp | `build_nuke_comp` (headless Nuke, background: v000 comp with ACES 1.3 OCIO, EXR as ACES2065-1, SynthEyes camera/lens tree; renders the layout PNG plates, sRGB / ACES 1.0 SDR), `nuke_comp_status` (progress; verifies, then records the plates in the manifest) |
+| Hand-off | `write_handoff` (`HANDOFF.md` for the layout artist/skill: status READY / READY WITH WARNINGS / NOT LAYOUT QUALITY from the solve grade, exact Blender setup, files, colour, known issues; plus `layout_setup_blender.py`, a reference scene setup that reads the manifest) |
 | Layout | `export_layout_alembic` (the hand-off: one Alembic with only the camera + layout cones; picks 12 cones itself if none exist), `add_layout_cones` (automatic choice of well-solved, spread-out trackers, or by name/all; tip on the point, auto-sized) |
 | Actions & dialogs | `list_actions`, `run_action`, `popup_info`, `popup_click`, `set_dialog_value` (text, numbers, checkboxes, dropdowns, file-dialog names), `set_ui` |
 | Output | `export` (waits for the file), `save_scene`, `save_image_sequence` (undistorted/processed frames as PNG/EXR/JPG/...; waits, verifies count) |
@@ -148,6 +149,9 @@ $env:SYN_TEST_LENS_SNI = "D:\copy\of\solved_with_distortion.sni"
 $env:SYN_TEST_NUKE = "1"
 ```
 
+`tests\blender_check_handoff.py <track_dir>` (headless Blender) runs the
+hand-off's `layout_setup_blender.py` and checks fps, range, size, camera and
+that scene frame N shows PNG N.
 `tests\blender_compare_undistort.py` (headless Blender) measures, patch by
 patch, whether two undistorted sequences put pixels in the same place, e.g.
 Nuke's layout PNGs vs SynthEyes' own Save Sequence.

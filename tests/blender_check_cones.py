@@ -43,7 +43,10 @@ if export_py.lower().endswith(".abc"):
         sc.render.fps, sc.render.fps_base = fps_arg
     print("RESULT abc contents:", sorted((o.type, o.name) for o in bpy.data.objects))
 else:
-    exec(compile(open(export_py, encoding="utf-8").read(), export_py, "exec"), {"__name__": "__main__"})
+    # a SynthEyes "Blender (Python)" export, or the hand-off's layout_setup_blender.py
+    # (then the scene's fps/size/camera come from that script, not from --fps/--res)
+    exec(compile(open(export_py, encoding="utf-8").read(), export_py, "exec"),
+         {"__name__": "__main__", "__file__": export_py})
 sc = bpy.context.scene
 cam = sc.camera
 W, H = sc.render.resolution_x, sc.render.resolution_y

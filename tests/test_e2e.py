@@ -53,6 +53,8 @@ async def call(session, tool, **args):
 async def nuke_comp_checks(s, proj, shot, distorted):
     """Headless Nuke comp + PNG plates for a finished delivery (SYN_TEST_NUKE=1)."""
     tag = "distorted" if distorted else "undistorted"
+    err, v = await call(s, "write_handoff", project_root=proj, shot=shot)
+    check(f"handoff ({tag}): refused before the PNG plates exist", err and "build_nuke_comp" in str(v), v)
     err, v = await call(s, "build_nuke_comp", project_root=proj, shot=shot)
     check(f"nuke comp ({tag}): build starts in the background", not err and v.get("started"), v)
     st = {}
@@ -75,6 +77,23 @@ async def nuke_comp_checks(s, proj, shot, distorted):
           os.path.isfile(cm) and os.path.isfile(os.path.join(os.path.dirname(cm), f"{shot}_comp_v000.nk")))
     err, v = await call(s, "build_nuke_comp", project_root=proj, shot=shot)
     check(f"nuke comp ({tag}): refuses to rebuild without overwrite", err and "overwrite" in str(v), v)
+    err, v = await call(s, "write_handoff", project_root=proj, shot=shot, notes="e2e note")
+    note = os.path.join(vdir, "HANDOFF.md")
+    text = open(note, encoding="utf-8").read() if os.path.isfile(note) else ""
+    grade = man["solve"].get("grade")
+    exp = "NOT LAYOUT QUALITY" if grade in ("fix", "unknown") else ("READY WITH WARNINGS"
+                                                                    if man.get("warnings") else "READY")
+    check(f"handoff ({tag}): note + setup script written, status follows the solve grade",
+          not err and v.get("status") == exp and f"**Status: {exp}**" in text
+          and os.path.isfile(os.path.join(vdir, "layout_setup_blender.py")), (v, grade))
+    check(f"handoff ({tag}): note has fps, range, render size, background and notes",
+          man["plate"]["fps_ratio"] in text and f"{a}-{b}" in text
+          and "{}x{}".format(*man["camera"]["render_resolution"]) in text
+          and lp["path"] in text and "e2e note" in text)
+    m2 = json.load(open(os.path.join(vdir, "manifest.json")))
+    check(f"handoff ({tag}): manifest points to it", (m2.get("handoff") or {}).get("note") == "HANDOFF.md", m2.get("handoff"))
+    err, v = await call(s, "write_handoff", project_root=proj, shot=shot)
+    check(f"handoff ({tag}): refuses to overwrite", err and "overwrite" in str(v), v)
 
 
 async def main():
@@ -93,7 +112,7 @@ async def main():
                       "save_scene", "prune_trackers", "set_dialog_value",
                       "save_image_sequence", "add_layout_cones", "export_layout_alembic",
                       "lens_state", "apply_lens_workflow", "deliver_track",
-                      "build_nuke_comp", "nuke_comp_status"]:
+                      "build_nuke_comp", "nuke_comp_status", "write_handoff"]:
                 check(f"tool registered: {t}", t in tools)
 
             err, st = await call(s, "status")
@@ -501,6 +520,10 @@ async def main():
                           and man["camera"]["render_resolution"] == man["plate"]["resolution"]
                           and isinstance(man["plate"]["fps"], float) and len(man["cones"]["names"]) == 12
                           and man["camera"]["focal_mm"] and man["plate"]["frames"][0] is not None, man)
+                    check("delivery manifest: camera name and a solve grade",
+                          not err and man["camera"].get("name") and man["solve"].get("grade")
+                          in ("good", "review", "fix")
+                          and (man["solve"]["grade"] == "good") == ("warning" not in man["solve"]), man.get("solve"))
                     err, v = await call(s, "deliver_track", project_root=proj, shot="sh010")
                     check("deliver_track refuses a non-empty version folder", err and "already has files" in str(v), v)
                     err, v = await call(s, "build_nuke_comp", project_root=proj, shot="nosuchshot")

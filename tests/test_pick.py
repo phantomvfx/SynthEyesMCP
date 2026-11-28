@@ -50,5 +50,14 @@ check("count=0 returns all", len(_pick_spread([dict(c) for c in cands], 0)) == l
 weak = [{"nm": f"w{k}", "pos": [k, 0, 0], "err": 1.0 + k, "life": 0.1, "dist": 10.0 + k} for k in range(20)]
 check("relaxes the filters when the strict pool is too small", len(_pick_spread(weak, 12)) == 12)
 
+from server import _solve_grade  # noqa: E402
+check("grade: 0.28 hpix is good, no warning", _solve_grade(0.28, 62, 62)["grade"] == "good"
+      and "warning" not in _solve_grade(0.28, 62, 62))
+check("grade: 1.5 hpix is review", _solve_grade(1.5, 62, 62)["grade"] == "review")
+check("grade: 2.13 hpix is fix, with a warning",
+      _solve_grade(2.13, 120, 120)["grade"] == "fix" and "NOT layout" in _solve_grade(2.13, 120, 120)["warning"])
+check("grade: good error but most trackers unsolved -> review", _solve_grade(0.3, 10, 40)["grade"] == "review")
+check("grade: unknown error", _solve_grade(None, 0, 0)["grade"] == "unknown")
+
 print("\nFAILED:" if fails else "\nALL PASSED", fails if fails else "")
 sys.exit(1 if fails else 0)

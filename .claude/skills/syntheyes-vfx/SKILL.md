@@ -231,18 +231,28 @@ the Lens Workflow script first"), so a distorted shot goes through the
 4. Exports from this scene:
    - `Blender (Python)`: render 3072x1620, sensor 37.338 mm, lens 18.88 mm,
      frames 1001-1179. Its background image still points at the ORIGINAL
-     distorted plate: the layout must use the undistorted overscan sequence
-     (`save_image_sequence` from this scene gives exactly that geometry).
+     distorted plate (and has `frame_start = 1`): the layout must use the
+     undistorted overscan sequence instead. Save Sequence on this scene reads
+     "Output size: 3072x1620, 179 frames", the same geometry as the camera.
    - `Alembic 1.5+` / `Filmbox FBX`: same overscan camera.
-   - `Nuke (Current)` with `{"Timeline setup": "Match frames", "Use LensDistort
-     node": true}`: the exporter reverts the lens workflow by itself (the
-     "Remove Lens Workflow:" option made no difference): native 2048x1080 Root
-     and Read, Camera2 with haperture 24.892, focal 18.88 and a `win_translate`
-     lens-centre offset, and **LensDistortion2** nodes "Cam1UnDistort" (output
-     Undistort) and "Cam1ReDistort" (Redistort) using preset "3DEqualizer/3DE4
-     Radial - Standard, Degree 4" with the solved coefficients. That is the
-     NukeX apply/remove-distortion setup: undistort the plate, comp CG rendered
-     with the overscan camera, redistort, merge over the plate.
+   - `Nuke (Current)`: always set "Remove Lens Workflow:" explicitly, because
+     the exporter remembers its last value. Use
+     `{"Timeline setup": "Match frames", "Use LensDistort node": true,
+     "Allow solver distortion": true, "Remove Lens Workflow:": ...}`:
+     - **"None" (use this; it matches Blender):** Root 3072x1620. The 2048x1080
+       Read goes through Transform `Cam1UnXf` and Crop, then LensDistortion2
+       **Undistort**, scaled to 3072x1620, preset "3DEqualizer/3DE4 Radial -
+       Standard, Degree 4" with the solved coefficients. Camera2 has haperture
+       37.338, focal 18.88 and no `win_translate`, which is the same camera as
+       Blender. ScanlineRender renders at 3072x1620, then LensDistortion2
+       **Redistort**, Transform `Cam1ReXf` and Crop, merged over the plate. The
+       undistorted overscan plate from this tree is what the layout PNGs are
+       written from (Nuke OCIO), so plate, PNGs, Blender and Nuke share one
+       geometry.
+     - "Undo earlier run": the native 2048x1080 setup. Camera haperture 24.892
+       with a `win_translate` lens-centre offset, Undistort and Redistort at
+       2048x1080, ScanlineRender overscan 143x89. It does NOT match the Blender
+       camera, so don't use it for layout.
 5. Undistorted shot (no distortion solved): skip the workflow; every export
    above uses the plate as is; PNGs are still delivered.
 

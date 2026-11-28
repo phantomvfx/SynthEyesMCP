@@ -137,6 +137,10 @@ SynthEyes must not be running; the suites launch real instances and kill them.
 # (use a COPY: SynthEyes writes an .ifl file beside image sequences)
 $env:SYN_TEST_PLATE = "D:\copy\of\shot.0001.jpg"
 .\.venv\Scripts\python.exe tests\test_e2e.py
+
+# optional: the distorted path (Lens Workflow + delivery) on a COPY of a solved
+# .sni whose solver holds lens distortion
+$env:SYN_TEST_LENS_SNI = "D:\copy\of\solved_with_distortion.sni"
 ```
 
 `test_e2e.py` drives the server over the real MCP stdio protocol (stdout

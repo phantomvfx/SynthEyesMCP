@@ -1453,7 +1453,10 @@ def export_layout_alembic(export_file: str, cones: int = 12,
                                      "camera drifts off the plate over the shot")
                                     if isinstance(rate, (int, float)) else None,
                     "hidden_during_export": {"trackers": len(trk_on), "meshes": len(mesh_on)},
-                    "restored": restored, "frames": [h.AnimStart(), h.AnimEnd()]})
+                    "restored": restored,
+                    "frames_0based": [h.AnimStart(), h.AnimEnd()],
+                    "frames_note": "SynthEyes 0-based frames; the file uses plate numbers "
+                                   "(Match frames)"})
         if added:
             res["cones_added"] = {k: added[k] for k in ("added", "picked", "selection", "height",
                                                          "warning") if k in added}
@@ -1561,8 +1564,15 @@ def apply_lens_workflow(save_before: str, overwrite: bool = False) -> dict:
                 break
         if prev_room:
             h.SetRoom(prev_room)
+        # save_scene named the scene after the backup: rename it (no save) so a
+        # later Ctrl+S / save_scene() / auto-save cannot overwrite the pre-lens file
+        h.SetSNIFileName(post_name)
         return _lens_state(h)
+    base = path[:-4]
+    post_name = (base[:-len("_prelens")] if base.lower().endswith("_prelens")
+                 else base + "_2pass") + ".sni"
     after = bridge.call(run)
+    after["scene_file"] = post_name
     crash = _crash_dialog()
     problems = []
     if crash:
@@ -1576,9 +1586,13 @@ def apply_lens_workflow(save_before: str, overwrite: bool = False) -> dict:
             problems.append(f"rmserr changed {before['rmserr']} -> {after['rmserr']}")
     if problems:
         raise BridgeError("Lens Workflow result failed checks: " + "; ".join(problems)
-                          + f". Nothing saved; the pre-lens scene is {path}")
-    return {"applied": "two_pass", "saved_before": path, "before": before, "after": after,
-            "next": "add cones / deliver_track (they save the result)"}
+                          + f". Nothing saved; the pre-lens scene is {path} (the open scene "
+                          f"is now named {os.path.basename(post_name)}: don't save it)")
+    return {"applied": "two_pass", "saved_before": path, "scene_file": post_name,
+            "before": before, "after": after,
+            "note": f"scene renamed to {os.path.basename(post_name)} (not saved yet) so the "
+                    "pre-lens backup stays untouched",
+            "next": "deliver_track (it saves the result)"}
 
 
 # ------------------------------------------------------------ delivery
@@ -1707,6 +1721,17 @@ def deliver_track(project_root: str, shot: str, version: int = 1,
         cone_res = bridge.call(lambda h: None if any(
             str(m.Get("nm")).startswith(CONE_PREFIX) for m in h.Meshes()) else _add_cones(
             h, cones, None, "", 0.0, 0.0, True, 12, True, 500, "MCP add layout cones"))
+        if cone_res is None:            # cones were already there: describe them
+            def existing(h):
+                trs = {t.Get("nm"): t for t in h.Cameras()[0].Trackers()}
+                out = []
+                for m in h.Meshes():
+                    nm = str(m.Get("nm"))
+                    t = trs.get(nm[len(CONE_PREFIX):]) if nm.startswith(CONE_PREFIX) else None
+                    if t is not None:
+                        out.append({"nm": t.Get("nm"), "errorHpix": round(t.Get("errorHpix"), 3)})
+                return {"picked": out, "existing": True}
+            cone_res = bridge.call(existing)
         step = "save scene (before exports)"
         # an unsaved scene makes some exporters ask "use auto-save?"; also gives
         # the exporters a scene name next to the delivery

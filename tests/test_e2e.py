@@ -477,6 +477,50 @@ async def main():
                     check("deliver_track refuses a non-empty version folder", err and "already has files" in str(v), v)
                 shutil.rmtree(proj, ignore_errors=True)
 
+            # optional: distorted path on a COPY of a solved .sni with solver distortion
+            lens_src = os.environ.get("SYN_TEST_LENS_SNI")
+            if lens_src:
+                lproj = tempfile.mkdtemp(prefix="syn_mcp_e2e_lens_")
+                lsni = os.path.join(lproj, "input.sni")
+                shutil.copy2(lens_src, lsni)
+                await call(s, "run_python", code="hlev.ClearChanged()")
+                err, v = await call(s, "open_scene", path=lsni)
+                check("lens: scene opens", not err and v.get("opened"), v)
+                err, ls = await call(s, "lens_state")
+                check("lens: solver holds distortion before", not err and ls["solver_distortion"] is True, ls)
+                err, v = await call(s, "deliver_track", project_root=lproj, shot="sh020")
+                check("lens: deliver_track refuses, names apply_lens_workflow",
+                      err and "apply_lens_workflow" in str(v), v)
+                vdir = os.path.join(lproj, "shots", "sh020", "track", "v001")
+                os.makedirs(vdir)
+                pre = os.path.join(vdir, "sh020_track_v001_prelens.sni")
+                err, v = await call(s, "apply_lens_workflow", save_before=pre)
+                check("lens: two-pass applied (bigger output, no solver distortion, same rmserr)",
+                      not err and v["after"]["solver_distortion"] is False
+                      and v["after"]["output_resolution"][0] > v["before"]["output_resolution"][0]
+                      and v["after"]["rmserr"] == v["before"]["rmserr"]
+                      and v["scene_file"].endswith("sh020_track_v001.sni"), v)
+                pre_mtime = os.path.getmtime(pre) if os.path.exists(pre) else None
+                err, v = await call(s, "apply_lens_workflow", save_before=pre, overwrite=True)
+                check("lens: refuses to run twice", err and "must not run twice" in str(v), v)
+                err, v = await call(s, "save_scene")
+                check("lens: a plain save goes to the renamed scene, not the backup",
+                      not err and v.get("path", "").endswith("sh020_track_v001.sni")
+                      and os.path.getmtime(pre) == pre_mtime, v)
+                err, v = await call(s, "deliver_track", project_root=lproj, shot="sh020", overwrite=True)
+                man = json.load(open(os.path.join(vdir, "manifest.json"))) if not err else {}
+                check("lens: delivery complete, distorted, overscan render size, prelens kept",
+                      not err and man["status"] == "complete" and man["lens"]["distorted"] is True
+                      and man["camera"]["render_resolution"][0] > man["plate"]["resolution"][0]
+                      and man["lens"]["prelens_sni"] == "sh020_track_v001_prelens.sni"
+                      and man["lens"]["nuke"].startswith("nuke .nk holds LensDistortion2")
+                      and len(man["cones"]["picked"]) == 12, man or v)
+                err, v = await call(s, "open_scene", path=pre)
+                err, v = await call(s, "lens_state")
+                check("lens: the backup still holds the pre-lens solve",
+                      not err and v["solver_distortion"] is True and v["prep_changed"] is False, v)
+                shutil.rmtree(lproj, ignore_errors=True)
+
             # refuse to quit with unsaved changes (dirty the scene again first)
             await call(s, "run_python", undo_title="e2e dirty", code="hlev.CreateNewTracker(hlev.Cameras()[0])")
             err, st = await call(s, "status")

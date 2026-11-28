@@ -22,6 +22,7 @@ Windows only (WMI launch, `ctypes.windll`, `tasklist`). Python 3.11, `mcp>=1.12,
 .\.venv\Scripts\python.exe tests\test_e2e.py          # 80+ checks over real MCP stdio
 .\.venv\Scripts\python.exe tests\test_lifecycle.py    # survives server exit/kill, reattach
 $env:SYN_TEST_PLATE = "C:\path\to\copy\of\shot.0001.jpg"   # optional: real auto-track/solve/export
+$env:SYN_TEST_LENS_SNI = "C:\path\to\solved_distorted.sni"  # optional: Lens Workflow + delivery
 ```
 
 Run **both** suites after any change to `bridge.py` or lifecycle code. The tests

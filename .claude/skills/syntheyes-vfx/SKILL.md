@@ -225,18 +225,22 @@ workflow already ran, if cones exist, with a dialog open), then checks the
 result (no crash warning, distortion 0, output bigger than the plate, `rmserr`
 unchanged) and returns before/after values. First decide the distortion is
 real (lens grid, known lens, clear solve gain): the tool can't tell noise from
-a real lens. `lens_state` shows where the distortion is now. **[verified]**
+a real lens. `lens_state` shows where the distortion is now. Afterwards the
+open scene is renamed (not saved) from `..._prelens.sni` to
+`<shot>_track_v001.sni`, so a later save never overwrites the backup.
+**[verified]**
 
-1. Save `<shot>_track_v001.sni` (solved, lens parameters solved, before the
-   workflow).
+What it does (reference; don't redo by hand):
+
+1. Saves the solved scene, lens parameters solved, as `_prelens.sni`.
 2. Lens Workflow with 1001 Undistorted(1) = false, **1002 Redistorted(2) =
    true**, 1003/1004 = false, 1005 = true, then OK. The shot becomes an
    **overscan undistorted** image that keeps every plate pixel: on the 2048x1080
    rooftop EXR it became 3072x1620 (1.5x), FOV 66.8 -> 89.3 deg, back plate
    24.892 -> 37.338 mm, focal unchanged (18.88 mm), lens parameters 0 (moved to
    the image prep), `rmserr` unchanged. Check `status` for `crash_warning`.
-3. Save as `<shot>_track_v002_2pass.sni`.
-4. Exports from this scene:
+3. `deliver_track` then saves the final `<shot>_track_v001.sni`.
+4. Exports from this scene (all done by `deliver_track`; details for checking):
    - `Blender (Python)`: render 3072x1620, sensor 37.338 mm, lens 18.88 mm,
      frames 1001-1179. Its background image still points at the ORIGINAL
      distorted plate (and has `frame_start = 1`): the layout must use the
@@ -315,7 +319,7 @@ mean 0.13 px, max 0.34 px).
 This is the camera deliverable for the Blender layout. On the FINAL scene
 (the two-pass scene for a distorted shot), run:
 
-`export_layout_alembic(export_file="<shot>/track/v001/<shot>_layout_v001.abc")`
+`export_layout_alembic(export_file="<root>/shots/<shot>/track/v001/camera/<shot>_layout_v001.abc")`
 
 No input is needed. If the scene has no cones yet, it adds 12 by itself (see
 "How the 12 are chosen" below). The Alembic holds only the camera, the cones

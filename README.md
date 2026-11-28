@@ -45,6 +45,7 @@ Start a new Claude Code session so the tools load, then ask it to run `status`.
 | `SYNTHEYES_EXE` | `L:\Apps\BorisFX\SynthEyes 2026\SynthEyes64.exe` | SynthEyes executable. Change after an upgrade/move; no code edit needed. |
 | `SYNTHEYES_LAUNCH_WAIT` | `60` | Seconds to wait for a fresh SynthEyes to start listening. |
 | `SYNTHEYES_TIMEOUT` | `300` | Per-command socket timeout (seconds). A timeout is treated as a lost connection. |
+| `NUKE_EXE` | `L:\Apps\Nuke17.0v1\Nuke17.0.exe` | Nuke used headless (`-t`) by `build_nuke_comp`. A plain Nuke license renders it (no NukeX needed). |
 
 After a SynthEyes upgrade, re-copy SyPy3 (same `Copy-Item` as above) and update `SYNTHEYES_EXE`.
 
@@ -57,6 +58,7 @@ After a SynthEyes upgrade, re-copy SyPy3 (same `Copy-Item` as above) and update 
 | Data | `get_attr`, `get_attr_frames`, `set_attr` (undoable) |
 | Solve cleanup | `prune_trackers` (delete trackers over an `errorHpix` threshold; dry-run by default, capped, one undo step) |
 | Delivery | `deliver_track` (one call: versioned folder with the final `.sni`, layout Alembic, Nuke `.nk`, Blender backup and a `manifest.json` contract), `lens_state`, `apply_lens_workflow` (two-pass Lens Workflow with guards: saves the pre-lens scene first, verifies the result) |
+| Comp | `build_nuke_comp` (headless Nuke, background: v000 comp with ACES 1.3 OCIO, EXR as ACES2065-1, SynthEyes camera/lens tree; renders the layout PNG plates, sRGB / ACES 1.0 SDR), `nuke_comp_status` (progress; verifies, then records the plates in the manifest) |
 | Layout | `export_layout_alembic` (the hand-off: one Alembic with only the camera + layout cones; picks 12 cones itself if none exist), `add_layout_cones` (automatic choice of well-solved, spread-out trackers, or by name/all; tip on the point, auto-sized) |
 | Actions & dialogs | `list_actions`, `run_action`, `popup_info`, `popup_click`, `set_dialog_value` (text, numbers, checkboxes, dropdowns, file-dialog names), `set_ui` |
 | Output | `export` (waits for the file), `save_scene`, `save_image_sequence` (undistorted/processed frames as PNG/EXR/JPG/...; waits, verifies count) |
@@ -141,7 +143,14 @@ $env:SYN_TEST_PLATE = "D:\copy\of\shot.0001.jpg"
 # optional: the distorted path (Lens Workflow + delivery) on a COPY of a solved
 # .sni whose solver holds lens distortion
 $env:SYN_TEST_LENS_SNI = "D:\copy\of\solved_with_distortion.sni"
+# optional: also build the Nuke comp + render the PNG plates for each delivery
+# (headless Nuke, NUKE_EXE; adds ~10 min)
+$env:SYN_TEST_NUKE = "1"
 ```
+
+`tests\blender_compare_undistort.py` (headless Blender) measures, patch by
+patch, whether two undistorted sequences put pixels in the same place, e.g.
+Nuke's layout PNGs vs SynthEyes' own Save Sequence.
 
 `test_e2e.py` drives the server over the real MCP stdio protocol (stdout
 cleanliness, errors, dialogs, save, export, kill/recover).

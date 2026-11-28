@@ -7,6 +7,7 @@ Environment:
   SYNTHEYES_EXE          path to SynthEyes64.exe
   SYNTHEYES_LAUNCH_WAIT  seconds to wait for a fresh instance (default 60)
   SYNTHEYES_TIMEOUT      per-command socket timeout seconds (default 300)
+  NUKE_EXE               Nuke executable for build_nuke_comp (headless, -t)
 
 Licensing: SyPy is for improving an artist's own workflow. This server only
 ever talks to a SynthEyes on the same machine, driven interactively by the
@@ -26,7 +27,8 @@ from typing import Any, Optional, Union
 
 from mcp.server.fastmcp import FastMCP
 
-from bridge import Bridge, BridgeError, Config, bridge, to_json  # patches SyPy3
+from bridge import (Bridge, BridgeError, Config, _pid_alive, bridge,  # patches SyPy3
+                    spawn_outside_job, to_json)
 import SyPy3
 import win32dlg
 
@@ -1823,6 +1825,265 @@ def deliver_track(project_root: str, shot: str, version: int = 1,
             "files": {k: os.path.basename(p) for k, p in files.items()},
             "summary": {k: manifest[k] for k in ("plate", "camera", "lens", "solve")},
             "cones": manifest["cones"]["names"], "warnings": manifest.get("warnings", [])}
+
+
+# ------------------------------------------------------------ Nuke comp (headless)
+
+NUKE_EXE = os.environ.get("NUKE_EXE", r"L:\Apps\Nuke17.0v1\Nuke17.0.exe")
+NUKE_BUILDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nuke_comp.py")
+PNG_DISPLAY, PNG_VIEW = "sRGB - Display", "ACES 1.0 - SDR Video"
+
+
+def _write_json_atomic(path: str, data: dict) -> None:
+    import json
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def _comp_paths(project_root: str, shot: str, track_version: int, comp_version: int) -> dict:
+    import json
+    tv, cv = f"v{track_version:03d}", f"v{comp_version:03d}"
+    sroot = os.path.join(os.path.abspath(project_root), "shots", shot)
+    tdir = os.path.join(sroot, "track", tv)
+    mpath = os.path.join(tdir, "manifest.json")
+    if not os.path.isfile(mpath):
+        raise BridgeError(f"no track delivery manifest at {mpath}; run deliver_track first")
+    man = json.load(open(mpath, encoding="utf-8"))
+    if man.get("status") != "complete":
+        raise BridgeError(f"track delivery {tv} is not complete (status {man.get('status')!r})")
+    cdir = os.path.join(sroot, "comp", cv)
+    kind = "undist" if man["lens"]["distorted"] else "plate"
+    return {"manifest": man, "manifest_path": mpath, "track_dir": tdir, "comp_dir": cdir,
+            "tv": tv, "cv": cv,
+            "syntheyes_nk": os.path.join(tdir, man["files"]["nuke_nk"]),
+            "comp_nk": os.path.join(cdir, f"{shot}_comp_{cv}.nk"),
+            "png_first": os.path.join(tdir, "plates", f"{shot}_{kind}_{tv}.{man['plate']['frames'][0]}.png"),
+            "png_path": os.path.join(tdir, "plates", f"{shot}_{kind}_{tv}.####.png"),
+            "qc_path": os.path.join(cdir, "qc", f"{shot}_qc_{cv}.####.png"),
+            "exr_path": os.path.join(cdir, "render", f"{shot}_comp_{cv}.####.exr"),
+            "status": os.path.join(cdir, "_nuke_build_status.json"),
+            "job": os.path.join(cdir, "_nuke_build_job.json")}
+
+
+@mcp.tool()
+def build_nuke_comp(project_root: str, shot: str, track_version: int = 1,
+                    comp_version: int = 0, render_pngs: bool = True,
+                    overwrite: bool = False, wait_s: float = 0.0) -> dict:
+    """Step after deliver_track: build the v000 Nuke comp in a HEADLESS Nuke
+    (never the artist's open session) and render the layout PNG plates.
+
+    Reads shots/<shot>/track/vNNN/manifest.json (must be complete) and writes
+      shots/<shot>/comp/v000/<shot>_comp_v000.nk   ACES 1.3 OCIO (studio config),
+          EXR Read as ACES2065-1, the SynthEyes camera/lens tree, Root =
+          render resolution, plate frames, 23.976 etc.; Write_comp_exr
+          (ACES2065-1, final redistorted comp; NOT rendered), Write_layout_png,
+          Write_qc_png
+      shots/<shot>/comp/v000/qc/  3 QC frames: SynthEyes cubes over the
+          undistorted plate
+      shots/<shot>/track/vNNN/plates/<shot>_undist_vNNN.####.png  (or _plate_
+          when there is no distortion): the layout background, render size,
+          sRGB - Display / ACES 1.0 - SDR Video, 8 bit
+    Runs in the background (about 3-4 s a frame at 3072x1620). Poll
+    nuke_comp_status: it verifies everything (reopens the comp, counts and
+    checks PNGs) and only then records the plates in the track manifest.
+    wait_s > 0 polls here for up to that many seconds first."""
+    import json
+    import shutil
+    import re
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", shot or ""):
+        raise BridgeError("shot must be a plain name (letters, digits, _ . -)")
+    if not os.path.isfile(NUKE_EXE):
+        raise BridgeError(f"Nuke not found at {NUKE_EXE} (set NUKE_EXE)")
+    p = _comp_paths(project_root, shot, track_version, comp_version)
+    man = p["manifest"]
+    if os.path.isfile(p["status"]):
+        st = json.load(open(p["status"], encoding="utf-8"))
+        if st.get("stage") not in ("done", "failed", "verified") and _pid_alive(int(st.get("pid") or 0)):
+            raise BridgeError(f"a Nuke build is already running (pid {st['pid']}, stage "
+                              f"{st.get('stage')}); poll nuke_comp_status")
+    pngs = _seq_files(p["png_first"])
+    if (os.path.exists(p["comp_nk"]) or pngs) and not overwrite:
+        raise BridgeError(f"comp or plates exist ({os.path.basename(p['comp_nk'])}, "
+                          f"{len(pngs)} PNGs); use a new comp_version or overwrite=true")
+    if overwrite:
+        for f in pngs:
+            os.remove(f)
+        shutil.rmtree(os.path.join(p["comp_dir"], "qc"), ignore_errors=True)
+    os.makedirs(p["comp_dir"], exist_ok=True)
+    # the manifest must never claim plates that are being re-rendered
+    if man.get("layout_plates"):
+        man["layout_plates"] = {"status": "rendering"}
+        _write_json_atomic(p["manifest_path"], man)
+    a, b = man["plate"]["frames"]
+    w, h = man["camera"]["render_resolution"]
+    fwd = lambda s: s.replace("\\", "/")
+    note = (f"{shot} comp {p['cv']}  (built by SynthEyes MCP, headless)\n"
+            f"plate: {man['plate']['sequence']}\n  ACES2065-1, {a}-{b}, {man['plate']['fps_ratio']} fps\n"
+            f"camera/lens: SynthEyes track {p['tv']}"
+            + (f", two-pass lens workflow, overscan {man['lens']['overscan']}x "
+               f"({w}x{h})" if man["lens"]["distorted"] else ", no lens distortion")
+            + "\nWrite_comp_exr = final comp (not rendered yet)")
+    job = {"mode": "build", "shot": shot, "syntheyes_nk": fwd(p["syntheyes_nk"]),
+           "format": [w, h], "frames": [a, b], "fps": man["plate"]["fps"],
+           "comp_nk": fwd(p["comp_nk"]),
+           "png_path": fwd(p["png_path"]), "qc_path": fwd(p["qc_path"]),
+           "exr_path": fwd(p["exr_path"]), "qc_frames": [a, (a + b) // 2, b],
+           "render_png": bool(render_pngs), "note": note, "status_file": fwd(p["status"])}
+    _write_json_atomic(p["job"], job)
+    _write_json_atomic(p["status"], {"mode": "build", "stage": "launching", "pid": 0,
+                                     "started": time.time()})
+    pid, detached = spawn_outside_job([NUKE_EXE, "-t", NUKE_BUILDER, p["job"]],
+                                      p["comp_dir"], hidden=True)
+    try:                                       # don't clobber the builder's own status
+        cur = json.load(open(p["status"], encoding="utf-8"))
+        if cur.get("stage") == "launching":
+            _write_json_atomic(p["status"], dict(cur, pid=pid))
+    except (OSError, ValueError):
+        pass
+    out = {"started": True, "pid": pid, "survives_server_exit": detached,
+           "frames": [a, b], "render_size": [w, h], "nuke": NUKE_EXE,
+           "next": "poll nuke_comp_status(project_root, shot) until state is complete"}
+    if wait_s > 0:
+        end = time.time() + wait_s
+        while time.time() < end:
+            time.sleep(5)
+            st = nuke_comp_status(project_root, shot, track_version, comp_version)
+            if st["state"] in ("complete", "failed"):
+                return st
+        out["note"] = f"still running after {wait_s:g} s"
+    return out
+
+
+def _nuke_verify(p: dict) -> dict:
+    import json
+    vjob = dict(json.load(open(p["job"], encoding="utf-8")), mode="verify",
+                status_file=p["status"].replace("_status", "_verify").replace("\\", "/"))
+    vjob_path = p["job"].replace("_job", "_verify_job")
+    _write_json_atomic(vjob_path, vjob)
+    if os.path.exists(vjob["status_file"]):
+        os.remove(vjob["status_file"])
+    # Launched like the build (WMI, outside the MCP job): MCP clients hand servers a
+    # trimmed environment, and a Nuke started from it fails its RLM license check.
+    pid, _ = spawn_outside_job([NUKE_EXE, "-t", NUKE_BUILDER, vjob_path], p["comp_dir"],
+                               hidden=True)
+    end = time.time() + 300
+    while time.time() < end and _pid_alive(pid) and not os.path.isfile(vjob["status_file"]):
+        time.sleep(0.5)
+    for _ in range(20):                        # the file may land just as Nuke exits
+        if os.path.isfile(vjob["status_file"]):
+            break
+        time.sleep(0.25)
+    if not os.path.isfile(vjob["status_file"]):
+        raise BridgeError("comp verify: the headless Nuke wrote no result (license? run "
+                          f"'{NUKE_EXE} -t' by hand to see why)")
+    st = json.load(open(vjob["status_file"], encoding="utf-8"))
+    if st.get("stage") != "verified":
+        raise BridgeError(f"comp verify failed: {st.get('error')}")
+    return st["verify"]
+
+
+@mcp.tool()
+def nuke_comp_status(project_root: str, shot: str, track_version: int = 1,
+                     comp_version: int = 0) -> dict:
+    """Progress of build_nuke_comp. When Nuke has finished it verifies the
+    result (reopens the comp headless: OCIO config, Root format/frames/fps,
+    Read = ACES2065-1, node sizes, Write settings; PNG count, frame numbers,
+    size, 8 bit) and only then records `layout_plates` in the track manifest
+    and writes comp/vNNN/comp_manifest.json. state: running / complete / failed."""
+    import json
+    p = _comp_paths(project_root, shot, track_version, comp_version)
+    man = p["manifest"]
+    if not os.path.isfile(p["status"]):
+        raise BridgeError("no Nuke build for this shot/version; run build_nuke_comp")
+    st = json.load(open(p["status"], encoding="utf-8"))
+    stage = st.get("stage")
+    if stage == "failed":
+        return {"state": "failed", "error": st.get("error"), "trace": st.get("trace")}
+    if stage != "done":
+        if not _pid_alive(int(st.get("pid") or 0)) and time.time() - st.get("started", 0) > 20:
+            return {"state": "failed", "error": f"Nuke (pid {st.get('pid')}) exited during "
+                    f"stage {stage!r} without finishing"}
+        return {"state": "running", "stage": stage, "frame": st.get("frame"),
+                "done": st.get("done"), "total": st.get("total"),
+                "elapsed_s": round(time.time() - st.get("started", time.time()))}
+    job = json.load(open(p["job"], encoding="utf-8"))
+    a, b = man["plate"]["frames"]
+    w, h = man["camera"]["render_resolution"]
+    pw, ph = man["plate"]["resolution"]
+    bpid = int(st.get("pid") or 0)
+    for _ in range(120):                       # let the build Nuke exit (license) first
+        if not _pid_alive(bpid):
+            break
+        time.sleep(0.5)
+    else:
+        return {"state": "running", "stage": "finishing (Nuke still exiting)"}
+    v = _nuke_verify(p)
+    problems = []
+
+    def want(label, got, exp):
+        if got != exp:
+            problems.append(f"{label}: {got!r}, expected {exp!r}")
+    want("colour management", v["color_management"], "OCIO")
+    if "aces-v1.3" not in (v["ocio_config"] or ""):
+        problems.append(f"OCIO config {v['ocio_config']!r} is not ACES 1.3")
+    want("Root format", v["format"], [w, h])
+    want("Root frames", v["frames"], [a, b])
+    if abs(v["fps"] - man["plate"]["fps"]) > 1e-3:
+        problems.append(f"Root fps {v['fps']} vs plate {man['plate']['fps']}")
+    want("Read colourspace", v["read_colorspace"], "ACES2065-1")
+    want("final comp size", v["final"], [pw, ph])
+    if man["lens"]["distorted"]:
+        want("Undistort size", v["undistort"], [w, h])
+        want("ScanlineRender size", v["scanline"], [w, h])
+    wp = v["Write_layout_png"] or {}
+    want("PNG write transform", [wp.get("transform"), wp.get("display"), wp.get("view"),
+                                 wp.get("datatype")], ["display", PNG_DISPLAY, PNG_VIEW, "8 bit"])
+    want("PNG write size", wp.get("size"), [w, h])
+    we = v["Write_comp_exr"] or {}
+    want("EXR write colourspace", we.get("colorspace"), "ACES2065-1")
+    pngs = _seq_files(p["png_first"]) if job["render_png"] else []
+    if job["render_png"]:
+        nums = sorted(int(os.path.basename(f).split(".")[-2]) for f in pngs)
+        want("PNG frames", [len(nums), nums[0] if nums else None, nums[-1] if nums else None],
+             [b - a + 1, a, b])
+        for f in (pngs[:1] + pngs[-1:]):
+            info = _png_info(f) or {}
+            want(f"{os.path.basename(f)} size/depth",
+                 [info.get("width"), info.get("height"), info.get("bit_depth")], [w, h, 8])
+    qc = _seq_files(p["qc_path"].replace("####", str(a)))
+    if len(qc) != 3:
+        problems.append(f"{len(qc)} QC frames, expected 3")
+    if problems:
+        return {"state": "failed", "error": "verification failed: " + "; ".join(problems),
+                "verify": v}
+    rel = lambda x: os.path.relpath(x, p["track_dir"]).replace("\\", "/")
+    plates = {"status": "complete" if job["render_png"] else "not_rendered",
+              "path": rel(p["png_path"]), "frames": [a, b], "count": len(pngs),
+              "resolution": [w, h], "undistorted": bool(man["lens"]["distorted"]),
+              "colorspace": f"{PNG_DISPLAY} / {PNG_VIEW} (OCIO {v['ocio_config']})",
+              "bit_depth": 8, "source": "plate EXR (ACES2065-1) -> "
+              + ("SynthEyes LensDistortion2 Undistort (two-pass overscan) -> " if
+                 man["lens"]["distorted"] else "") + "display transform",
+              "comp_nk": rel(p["comp_nk"]), "nuke": st.get("nuke")}
+    man["layout_plates"] = plates
+    _write_json_atomic(p["manifest_path"], man)
+    comp_man = {"status": "complete", "shot": shot, "version": p["cv"], "nuke": st.get("nuke"),
+                "ocio_config": v["ocio_config"], "comp_nk": os.path.basename(p["comp_nk"]),
+                "track_manifest": os.path.relpath(p["manifest_path"], p["comp_dir"]).replace("\\", "/"),
+                "root": {"format": v["format"], "frames": v["frames"], "fps": v["fps"]},
+                "plate_read": {"file": v["read_file"], "colorspace": v["read_colorspace"]},
+                "writes": {"Write_comp_exr": "final redistorted comp, ACES2065-1 EXR "
+                           "16-bit half (not rendered)",
+                           "Write_layout_png": "layout plates (rendered, see track manifest)",
+                           "Write_qc_png": "QC: SynthEyes cubes over the undistorted plate"},
+                "qc_frames": [os.path.basename(f) for f in qc],
+                "opens_in": f"Nuke {st.get('nuke')} or later (its built-in OCIO config)"}
+    _write_json_atomic(os.path.join(p["comp_dir"], "comp_manifest.json"), comp_man)
+    return {"state": "complete", "comp_nk": p["comp_nk"], "layout_plates": plates,
+            "qc": [os.path.join(os.path.dirname(p["qc_path"]), os.path.basename(f)) for f in qc],
+            "verify": v}
 
 
 @mcp.tool()

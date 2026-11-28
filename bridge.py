@@ -213,6 +213,38 @@ STATE_FILE = os.path.join(
 )
 
 
+def spawn_outside_job(args: list[str], cwd: str, hidden: bool = False) -> tuple[int, bool]:
+    """Start a process that outlives this server (see Bridge._spawn_detached).
+    Returns (pid, detached). hidden=True starts it with no visible window.
+    Falls back to a plain detached child (detached=False: dies with the server)."""
+    si = ("$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly "
+          "-Property @{ShowWindow=[uint16]0}; " if hidden else "")
+    arg_si = "; ProcessStartupInformation=$si" if hidden else ""
+    ps = (si + "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+          "-Arguments @{CommandLine=$env:SYN_CMDLINE; CurrentDirectory=$env:SYN_CWD"
+          + arg_si + "}; "
+          "if ($r.ReturnValue -ne 0) { exit (100 + [int]$r.ReturnValue) }; $r.ProcessId")
+    env = dict(os.environ, SYN_CMDLINE=subprocess.list2cmdline(args), SYN_CWD=cwd)
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            env=env, capture_output=True, text=True, timeout=45,
+            creationflags=0x08000000)  # CREATE_NO_WINDOW
+        if out.returncode == 0 and out.stdout.strip().isdigit():
+            return int(out.stdout.strip()), True
+        print(f"WMI launch failed ({out.returncode}): {out.stderr.strip()[:300]}",
+              file=sys.stderr)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"WMI launch failed: {e}", file=sys.stderr)
+    flags = 0x00000008 | 0x00000200                  # DETACHED | NEW_PROCESS_GROUP
+    if hidden:
+        flags |= 0x08000000                          # CREATE_NO_WINDOW
+    proc = subprocess.Popen(
+        args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, close_fds=True, creationflags=flags)
+    return proc.pid, False
+
+
 def _pid_alive(pid: int) -> bool:
     """True if a process with this pid exists. Uses OpenProcess; never signals
     the process (os.kill on Windows would TERMINATE it)."""
@@ -386,29 +418,8 @@ class Bridge:
         Falls back to a plain detached child, in which case `self.detached` is
         False and the instance will not survive the server.
         """
-        self.detached = False
-        ps = ("$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
-              "-Arguments @{CommandLine=$env:SYN_CMDLINE; CurrentDirectory=$env:SYN_CWD}; "
-              "if ($r.ReturnValue -ne 0) { exit (100 + [int]$r.ReturnValue) }; $r.ProcessId")
-        env = dict(os.environ, SYN_CMDLINE=subprocess.list2cmdline(args),
-                   SYN_CWD=os.path.dirname(args[0]))
-        try:
-            out = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                env=env, capture_output=True, text=True, timeout=45,
-                creationflags=0x08000000)  # CREATE_NO_WINDOW
-            if out.returncode == 0 and out.stdout.strip().isdigit():
-                self.detached = True
-                return int(out.stdout.strip())
-            print(f"WMI launch failed ({out.returncode}): {out.stderr.strip()[:300]}",
-                  file=sys.stderr)
-        except (OSError, subprocess.SubprocessError) as e:
-            print(f"WMI launch failed: {e}", file=sys.stderr)
-        proc = subprocess.Popen(
-            args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, close_fds=True,
-            creationflags=0x00000008 | 0x00000200)  # DETACHED | NEW_PROCESS_GROUP
-        return proc.pid
+        pid, self.detached = spawn_outside_job(args, os.path.dirname(args[0]))
+        return pid
 
     @staticmethod
     def _pick_port() -> int:

@@ -312,6 +312,50 @@ distorted (lens-test `.sni` -> `apply_lens_workflow` -> `deliver_track`;
 delivered Alembic in headless Blender at 3072x1620, 23.976 fps: 12 cones,
 mean 0.13 px, max 0.34 px).
 
+### Nuke v000 comp + layout PNG plates: `build_nuke_comp` **[verified]**
+
+After `deliver_track`: `build_nuke_comp(project_root, shot)`, then poll
+`nuke_comp_status(project_root, shot)` every ~30 s until `state` is
+`complete` (or `failed`, with the reason). It runs a **headless** Nuke
+(`NUKE_EXE`, default Nuke 17) in the background, never the artist's open
+Nuke. The Nuke MCP can open the finished comp to look at it.
+
+```
+shots/<shot>/comp/v000/<shot>_comp_v000.nk   the start comp
+shots/<shot>/comp/v000/qc/*.png              3 QC frames (first/mid/last)
+shots/<shot>/comp/v000/comp_manifest.json
+shots/<shot>/track/v001/plates/<shot>_undist_v001.####.png   (or _plate_
+                                             when there is no distortion)
+```
+
+- **Comp:** OCIO with Nuke's built-in ACES 1.3 studio config. Plate EXR
+  Read as **ACES2065-1**. The SynthEyes camera, lens and tracker tree is
+  pasted in. Root = render resolution (3072x1620 overscan when distorted),
+  plate frames, exact 23.976. `Write_comp_exr` (ACES2065-1, 16-bit half) sits
+  on the final redistorted 2048x1080 comp and is **not rendered**.
+  `Write_layout_png` and `Write_qc_png` use **sRGB - Display / ACES 1.0 - SDR
+  Video**, 8 bit.
+- **Layout PNGs (always produced):** distorted shot = plate through SynthEyes'
+  LensDistortion2 Undistort at the overscan size, the same geometry as the
+  Alembic camera; undistorted shot = the plate itself. About 1.3 s a frame at
+  3072x1620 (179 frames in 4 min).
+- **Checked against SynthEyes' own undistort** (`tests/blender_compare_undistort.py`,
+  same two-pass scene, ~220 corner patches over 3 frames): median offset
+  0.15 px, p95 0.63 px, a constant ~0.12 px x shift (filter / pixel-centre
+  convention), no growth toward the edges, so the lens model matches. The
+  method's own noise floor is 0.03 px median. Sub-pixel; fine for layout.
+- **Status checks before anything is recorded:** reopens the saved comp
+  headless and checks the config, Root format, frames and fps, the Read
+  colourspace, node sizes and Write settings; counts the PNGs (all frames,
+  plate numbers) and checks size and 8 bit. Only then is `layout_plates` added
+  to the track `manifest.json` (path, frames, resolution, colourspace). A
+  rebuild first marks it `rendering`.
+- Look at the QC frames (cubes on the tracked features). A comp saved by Nuke
+  17 uses Nuke 17's config name; older Nukes (16.1 ships the `ocio-v2.3`
+  variant) need the config switched on open.
+- Refuses to replace an existing comp or plates without `overwrite=true` (or
+  use `comp_version=1`).
+
 ### Layout hand-off: ONE Alembic with the camera + 12 cones **[verified]**
 
 (`deliver_track` does this for you; use it alone only for a one-off.)
@@ -461,7 +505,8 @@ close it.
 
 `status` · `launch` · `scene_summary` · `list_objects` · `get_attr` ·
 `get_attr_frames` · `set_attr` · `prune_trackers` · `lens_state` ·
-`apply_lens_workflow` · `deliver_track` · `add_layout_cones` ·
+`apply_lens_workflow` · `deliver_track` · `build_nuke_comp` ·
+`nuke_comp_status` · `add_layout_cones` ·
 `export_layout_alembic` · `list_actions` · `run_action` · `popup_info` ·
 `popup_click` · `new_scene_and_shot` · `add_shot` · `open_scene` ·
 `save_scene` · `export` · `set_ui` · `run_python` · `disconnect` ·

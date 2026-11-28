@@ -93,6 +93,16 @@ opening an image sequence makes SynthEyes write an `.ifl` beside the images.
   Running it twice compounds; `apply_lens_workflow` refuses.
 - Exporting from a never-saved scene can raise "use auto-save?" (Blender
   (Python) did): `deliver_track` saves the `.sni` before exporting.
+- Nuke (headless, `nuke_comp.py`): set the OCIO config BEFORE `nodePaste`,
+  or `ACES2065-1` is only "appended" to the Read menu. `nodePaste` ignores the
+  pasted Root (format/frames/fps): set them from the manifest. Nuke 17 and
+  16.1 ship different built-in config names (`ocio-v2.4` vs `-v2.3`); a
+  `ocio://` custom path did not load in `-t`. LensDistortion2 renders with a
+  plain Nuke license.
+- Start Nuke with `bridge.spawn_outside_job`, never `subprocess` from the
+  server: MCP clients give servers a trimmed environment and a Nuke started
+  from it fails its RLM license check ("Communications error"). In-process
+  tests from a normal shell don't show this; test through MCP stdio.
 - Alembic time is in seconds: a Blender scene must run at the shot's rate
   (23.976 = fps 24 / fps_base 1.001) or the camera drifts by mid-shot.
 - `Popup()` also reports progress dialogs ("Computing Blips", has a Stop

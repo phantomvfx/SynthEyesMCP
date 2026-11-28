@@ -50,6 +50,33 @@ async def call(session, tool, **args):
     return r.isError, data
 
 
+async def nuke_comp_checks(s, proj, shot, distorted):
+    """Headless Nuke comp + PNG plates for a finished delivery (SYN_TEST_NUKE=1)."""
+    tag = "distorted" if distorted else "undistorted"
+    err, v = await call(s, "build_nuke_comp", project_root=proj, shot=shot)
+    check(f"nuke comp ({tag}): build starts in the background", not err and v.get("started"), v)
+    st = {}
+    for _ in range(240):                                  # up to 20 min
+        await asyncio.sleep(5)
+        err, st = await call(s, "nuke_comp_status", project_root=proj, shot=shot)
+        if err or st.get("state") != "running":
+            break
+    check(f"nuke comp ({tag}): verified complete", not err and st.get("state") == "complete", st)
+    vdir = os.path.join(proj, "shots", shot, "track", "v001")
+    man = json.load(open(os.path.join(vdir, "manifest.json")))
+    lp = man.get("layout_plates") or {}
+    a, b = man["plate"]["frames"]
+    check(f"nuke comp ({tag}): manifest records all PNG plates at render size",
+          lp.get("status") == "complete" and lp.get("count") == b - a + 1
+          and lp.get("resolution") == man["camera"]["render_resolution"]
+          and lp.get("undistorted") is distorted and "ACES 1.0 - SDR Video" in lp.get("colorspace", ""), lp)
+    cm = os.path.join(proj, "shots", shot, "comp", "v000", "comp_manifest.json")
+    check(f"nuke comp ({tag}): comp .nk and comp manifest exist",
+          os.path.isfile(cm) and os.path.isfile(os.path.join(os.path.dirname(cm), f"{shot}_comp_v000.nk")))
+    err, v = await call(s, "build_nuke_comp", project_root=proj, shot=shot)
+    check(f"nuke comp ({tag}): refuses to rebuild without overwrite", err and "overwrite" in str(v), v)
+
+
 async def main():
     assert not syn_pids(), "close SynthEyes before running this test"
     params = StdioServerParameters(
@@ -65,7 +92,8 @@ async def main():
                       "open_scene", "export", "disconnect", "close_syntheyes", "set_ui",
                       "save_scene", "prune_trackers", "set_dialog_value",
                       "save_image_sequence", "add_layout_cones", "export_layout_alembic",
-                      "lens_state", "apply_lens_workflow", "deliver_track"]:
+                      "lens_state", "apply_lens_workflow", "deliver_track",
+                      "build_nuke_comp", "nuke_comp_status"]:
                 check(f"tool registered: {t}", t in tools)
 
             err, st = await call(s, "status")
@@ -475,6 +503,10 @@ async def main():
                           and man["camera"]["focal_mm"] and man["plate"]["frames"][0] is not None, man)
                     err, v = await call(s, "deliver_track", project_root=proj, shot="sh010")
                     check("deliver_track refuses a non-empty version folder", err and "already has files" in str(v), v)
+                    err, v = await call(s, "build_nuke_comp", project_root=proj, shot="nosuchshot")
+                    check("build_nuke_comp needs a track delivery", err and "deliver_track" in str(v), v)
+                    if os.environ.get("SYN_TEST_NUKE"):
+                        await nuke_comp_checks(s, proj, "sh010", distorted=False)
                 shutil.rmtree(proj, ignore_errors=True)
 
             # optional: distorted path on a COPY of a solved .sni with solver distortion
@@ -515,6 +547,8 @@ async def main():
                       and man["lens"]["prelens_sni"] == "sh020_track_v001_prelens.sni"
                       and man["lens"]["nuke"].startswith("nuke .nk holds LensDistortion2")
                       and len(man["cones"]["picked"]) == 12, man or v)
+                if os.environ.get("SYN_TEST_NUKE") and not err:
+                    await nuke_comp_checks(s, lproj, "sh020", distorted=True)
                 err, v = await call(s, "open_scene", path=pre)
                 err, v = await call(s, "lens_state")
                 check("lens: the backup still holds the pre-lens solve",

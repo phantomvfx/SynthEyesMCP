@@ -25,7 +25,7 @@ the comp (NukeX) and the Blender layout skill:
    (two-pass overscan). No distortion: skip.
 4. **Cones**: automatic, 12, inside `deliver_track` (or `add_layout_cones`).
 5. **Delivery**: `deliver_track(project_root, shot)` -> `shots/<shot>/track/v001/`
-   (final `.sni`, layout Alembic, Nuke `.nk`, `manifest.json`).
+   (final `.sni`, layout Alembic, Nuke `.nk`, `pointcloud.json`, `manifest.json`).
 6. **Comp + PNG plates**: `build_nuke_comp(project_root, shot)`, poll
    `nuke_comp_status` until `complete` (headless Nuke, a few minutes).
 7. **Hand-off**: `write_handoff(project_root, shot, notes="...")` ->
@@ -302,6 +302,7 @@ After a solve that passed QC (and, for a distorted shot, after
   camera/<shot>_layout_v001.abc      PRIMARY: camera + 12 cone_* meshes
   camera/<shot>_cam_v001_blender.py  backup only (background = distorted plate)
   nuke/<shot>_track_v001.nk          camera (+ LensDistortion2 un/redistort)
+  pointcloud.json                    solved trackers: 3D + per-frame 2D pixels
   manifest.json                      written LAST
 ```
 
@@ -323,9 +324,27 @@ don't guess:
   preset, `prelens_sni`.
 - `solve`: `rmserr_hpix`, trackers solved/total. `cones`: names, `picked`
   (why each), `median_error_hpix`.
-- `files`: relative to the manifest folder, `primary` flags, known issues.
+- `files`: relative to the manifest folder, `primary` flags, known issues;
+  `files.pointcloud` = "pointcloud.json".
 - `layout_instructions`: lines to pass on as is (fps, resolution, frames,
   which background to use). `warnings` if any.
+
+**`pointcloud.json`** (for the Blender layout skill): `shot`, `version`,
+`frames` [first, last] (plate numbers), `image_size` [W, H] =
+`camera.render_resolution` (overscan size on distorted shots), `coords`
+("SynthEyes world, axis mode Z-up, scene units"), `sampling` {`step`,
+`frames`: plate numbers read}, and `trackers`: every **solved** camera
+tracker with `name`, `pos` [x, y, z] (= its `wvec`), `error_hpix`,
+`lifetime` (valid / sampled frames), `far`, and `uv` {"1001": [px, py], ...}
+in render-image pixels, origin top-left (`px = (u + 1) / 2 * W`), only on
+sampled frames where the tracker is valid. Default (`frame_step=0`) samples
+every frame: reading is ~3,000 SyPy calls/s, ~11 s for 62 trackers x 179
+frames. For a delivery made before this existed:
+`export_pointcloud(project_root, shot, version=1)` opens the delivered
+`.sni` (refuses with unsaved changes), writes the file, sets only
+`files.pointcloud` in the manifest, never saves the scene; refuses an
+existing `pointcloud.json` unless `overwrite=true`; `frame_step=N` reads
+every Nth frame plus first, middle and last.
 
 Verified on the rooftop shot both ways: undistorted (e2e real-plate run) and
 distorted (lens-test `.sni` -> `apply_lens_workflow` -> `deliver_track`;
@@ -562,7 +581,7 @@ close it.
 
 `status` · `launch` · `scene_summary` · `list_objects` · `get_attr` ·
 `get_attr_frames` · `set_attr` · `prune_trackers` · `lens_state` ·
-`apply_lens_workflow` · `deliver_track` · `build_nuke_comp` ·
+`apply_lens_workflow` · `deliver_track` · `export_pointcloud` · `build_nuke_comp` ·
 `nuke_comp_status` · `write_handoff` · `add_layout_cones` ·
 `export_layout_alembic` · `list_actions` · `run_action` · `popup_info` ·
 `popup_click` · `new_scene_and_shot` · `add_shot` · `open_scene` ·

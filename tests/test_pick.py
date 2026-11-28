@@ -59,5 +59,44 @@ check("grade: 2.13 hpix is fix, with a warning",
 check("grade: good error but most trackers unsolved -> review", _solve_grade(0.3, 10, 40)["grade"] == "review")
 check("grade: unknown error", _solve_grade(None, 0, 0)["grade"] == "unknown")
 
+
+def check_pointcloud_doc():
+    from server import _pointcloud_doc
+    raw = [{"nm": "T1", "wvec": [1, 2, 3], "errorHpix": 0.2, "isFar": 0,
+            "uv": {0: (-1.0, -1.0), 2: (0.0, 0.5)}},
+           {"nm": "T2", "wvec": [0, 0, 0], "errorHpix": 0.4, "isFar": 1, "uv": {}}]
+    d = _pointcloud_doc(raw, 1001, (3072, 1620), {"shot": "S", "version": "v001",
+                        "frames": [1001, 1179], "axis": "Z-up", "step": 1})
+    t1 = d["trackers"][0]
+    assert t1["uv"] == {"1001": [0.0, 0.0], "1003": [1536.0, 1215.0]}
+    assert t1["pos"] == [1, 2, 3] and t1["far"] is False and t1["lifetime"] == 2 / 179
+    assert d["trackers"][1]["far"] is True and d["image_size"] == [3072, 1620]
+    # sampled: lifetime is over the SAMPLED frames, and the sampled list is recorded
+    raw5 = [{"nm": "T1", "wvec": [0, 0, 0], "errorHpix": 0.1, "isFar": 0,
+             "uv": {f: (0.0, 0.0) for f in (0, 5, 10)}}]
+    d5 = _pointcloud_doc(raw5, 1001, (100, 100), {"shot": "S", "version": "v001",
+                         "frames": [1001, 1011], "axis": "Z-up", "step": 5,
+                         "sampled": [0, 5, 10]})
+    assert d5["trackers"][0]["lifetime"] == 1.0
+    assert d5["sampling"]["frames"] == [1001, 1006, 1011]
+
+
+def check_sampled_frames():
+    from server import _sampled_frames
+    assert _sampled_frames(0, 178, 1) == list(range(179))
+    s5 = _sampled_frames(0, 178, 5)
+    assert s5[:3] == [0, 5, 10] and 89 in s5 and s5[-1] == 178 and s5 == sorted(set(s5))
+    assert _sampled_frames(0, 10, 5) == [0, 5, 10]
+
+
+for label, fn in [("pointcloud doc: pixels, plate-numbered keys, lifetime over sampled frames",
+                   check_pointcloud_doc),
+                  ("sampled frames: every Nth plus first, middle, last", check_sampled_frames)]:
+    try:
+        fn()
+        check(label, True)
+    except Exception as e:  # noqa: BLE001
+        check(label, False, repr(e))
+
 print("\nFAILED:" if fails else "\nALL PASSED", fails if fails else "")
 sys.exit(1 if fails else 0)

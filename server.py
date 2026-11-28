@@ -69,7 +69,7 @@ Attribute names are case sensitive. CAUTION: a misspelled/unknown attribute does
 NOT raise; it silently reads as null. A null can therefore mean "no such
 attribute". Verify names against the list above (or the Sizzle manual) when a
 value is unexpectedly null. Most numeric attributes come back as floats
-(booleans are 0.0/1.0). Reads are cheap (~0.1 ms), so sampling many frames is fine.
+(booleans are 0.0/1.0). Reads are cheap (~0.3 ms, ~3000/s), so sampling many frames is fine.
 Frames are 0-based; the shot's range is anim_range from status/scene_summary.
 """
 
@@ -1620,6 +1620,92 @@ def _solve_grade(rmserr, solved, total) -> dict:
     return out
 
 
+AXIS_NAMES = {0: "Z-up", 1: "Y-up", 2: "Y-up-left"}
+
+
+def _axis_name(mode) -> str:
+    return AXIS_NAMES.get(int(mode or 0), str(mode))
+
+
+# frame_step=0 (auto). Measured on the rooftop shot (62 trackers x 179 frames,
+# SynthEyes 2026.2): ~3,000 SyPy GetF calls/s, a full valid/u/v read ~11 s.
+# That is under the 60 s budget, so auto reads every frame (step 1).
+POINTCLOUD_AUTO_STEP = 1
+
+
+def _sampled_frames(a: int, b: int, step: int) -> list[int]:
+    """0-based frames a..b read for pointcloud.json: every frame for step 1,
+    else every `step`-th frame plus the first, middle and last."""
+    if step < 1:
+        raise BridgeError("frame_step must be >= 1 (0 = auto)")
+    if step == 1:
+        return list(range(a, b + 1))
+    return sorted(set(range(a, b + 1, step)) | {a, (a + b) // 2, b})
+
+
+def _pointcloud_doc(raw: list[dict], first_frame: int, image_size: tuple[int, int],
+                    meta: dict) -> dict:
+    """pointcloud.json from collected tracker data (pure). raw items:
+    {nm, wvec, errorHpix, isFar, uv: {f0: (u, v)}} with 0-based frame keys and
+    u, v in -1..1. uv goes out in render-image pixels (origin top-left), keyed
+    by plate frame number first_frame + f0; lifetime = valid / sampled frames."""
+    W, H = int(image_size[0]), int(image_size[1])
+    a, b = meta["frames"]
+    sampled = meta.get("sampled")
+    if sampled is None:
+        sampled = list(range(0, b - a + 1))
+    n = len(sampled)
+    trackers = []
+    for r in raw:
+        uv = {}
+        for f0 in sorted(r["uv"]):
+            u, v = r["uv"][f0]
+            uv[str(first_frame + int(f0))] = [round((u + 1) / 2 * W, 2),
+                                              round((v + 1) / 2 * H, 2)]
+        trackers.append({"name": r["nm"], "pos": list(r["wvec"]),
+                         "error_hpix": r["errorHpix"],
+                         "lifetime": len(r["uv"]) / n if n else 0.0,
+                         "far": bool(r["isFar"]), "uv": uv})
+    return {"shot": meta["shot"], "version": meta["version"], "frames": [a, b],
+            "image_size": [W, H],
+            "coords": f"SynthEyes world, axis mode {meta['axis']}, scene units",
+            "sampling": {"step": meta["step"],
+                         "frames": [first_frame + int(f) for f in sampled]},
+            "trackers": trackers}
+
+
+def _collect_pointcloud(h, step: int) -> list[dict]:
+    """Solved camera trackers: world position (wvec) and u, v on the sampled
+    frames where the tracker is valid (raw input for _pointcloud_doc)."""
+    frames = _sampled_frames(int(h.AnimStart()), int(h.AnimEnd()), step)
+    cams = h.Cameras()
+    if not cams:
+        raise BridgeError("no camera in the scene")
+    out = []
+    for t in cams[0].Trackers():
+        if t.Get("isSolved") != 1.0:
+            continue
+        uv = {}
+        for f in frames:
+            if t.GetF(f, "valid"):
+                uv[f] = (t.GetF(f, "u"), t.GetF(f, "v"))
+        out.append({"nm": t.Get("nm"), "wvec": [float(x) for x in t.Get("wvec")],
+                    "errorHpix": t.Get("errorHpix"), "isFar": t.Get("isFar"), "uv": uv})
+    return out
+
+
+def _scene_pointcloud(h, step: int, plate_frames: list, image_size, shot: str,
+                      version: str) -> dict:
+    a0, b0 = int(h.AnimStart()), int(h.AnimEnd())
+    a, b = int(plate_frames[0]), int(plate_frames[1])
+    if b0 - a0 != b - a:
+        raise BridgeError(f"scene range {a0}-{b0} does not match the plate frames {a}-{b}")
+    meta = {"shot": shot, "version": version, "frames": [a, b],
+            "axis": _axis_name(h.Scene().Get("axisMode")), "step": step,
+            "sampled": _sampled_frames(a0, b0, step)}
+    return _pointcloud_doc(_collect_pointcloud(h, step), a, image_size, meta)
+
+
 def _fps_ratio(rate) -> str:
     if not isinstance(rate, (int, float)) or rate <= 0:
         return "unknown"
@@ -1678,6 +1764,7 @@ def deliver_track(project_root: str, shot: str, version: int = 1,
         camera/<shot>_layout_v001.abc    PRIMARY: camera + layout cones
         camera/<shot>_cam_v001_blender.py  backup only (see manifest)
         nuke/<shot>_track_v001.nk        Nuke camera (+ LensDistortion nodes)
+        pointcloud.json                  solved trackers: 3D + per-frame 2D px
         manifest.json                    the contract for comp/layout
 
     Refuses while the solver still holds lens distortion: decide whether it is
@@ -1732,6 +1819,7 @@ def deliver_track(project_root: str, shot: str, version: int = 1,
         "layout_abc": os.path.join(root, "camera", f"{shot}_layout_{v}.abc"),
         "blender_py": os.path.join(root, "camera", f"{shot}_cam_{v}_blender.py"),
         "nuke_nk": os.path.join(root, "nuke", f"{shot}_track_{v}.nk"),
+        "pointcloud": os.path.join(root, "pointcloud.json"),
     }
     manifest: dict = {"status": "failed", "shot": shot, "version": v,
                       "created": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -1780,11 +1868,17 @@ def deliver_track(project_root: str, shot: str, version: int = 1,
         sv = save_scene(files["sni"], overwrite=True)
         if not sv.get("saved") and bridge.call(lambda h: h.HasChanged()):
             raise BridgeError(f"saving the scene failed: {sv}")
-        step = "manifest"
+        step = "pointcloud"
         nkf = _parse_nk(files["nuke_nk"])
         lens = info["lens"]
-        distorted = bool(lens["prep_changed"])
         rw, rh = lens["output_resolution"]
+        if nkf.get("first_frame") is None or nkf.get("last_frame") is None:
+            raise BridgeError("no first/last frame in the Nuke export")
+        pc = bridge.call(lambda h: _scene_pointcloud(
+            h, POINTCLOUD_AUTO_STEP, [nkf["first_frame"], nkf["last_frame"]], (rw, rh), shot, v))
+        _write_json_atomic(files["pointcloud"], pc)
+        step = "manifest"
+        distorted = bool(lens["prep_changed"])
         picked = (cone_res or {}).get("picked") or abc.get("cones_added", {}).get("picked")
         manifest.update({
             "status": "complete",
@@ -1798,8 +1892,7 @@ def deliver_track(project_root: str, shot: str, version: int = 1,
                                      round(lens["back_plate_mm"] * rh / rw, 6)],
                        "fov_deg": lens["fov"],
                        "alembic_axis": "Y-up (Blender's importer converts to Z-up)",
-                       "syntheyes_axis": {0: "Z-up", 1: "Y-up", 2: "Y-up-left"}.get(
-                           int(info["axis_mode"] or 0), str(info["axis_mode"])),
+                       "syntheyes_axis": _axis_name(info["axis_mode"]),
                        "units": "SynthEyes scene units (whatever scale the solve was set to)"},
             "lens": {"distorted": distorted,
                      "workflow": "two_pass (Redistorted(2))" if distorted else None,
@@ -1824,6 +1917,7 @@ def deliver_track(project_root: str, shot: str, version: int = 1,
                       "layout_abc": {"path": rel(files["layout_abc"]), "primary": True,
                                      "contains": "camera + cone_* meshes only"},
                       "nuke_nk": rel(files["nuke_nk"]),
+                      "pointcloud": rel(files["pointcloud"]),
                       "blender_py": {"path": rel(files["blender_py"]), "primary": False,
                                      "known_issues": ["background image points at the original "
                                                       "(distorted) plate",
@@ -1854,6 +1948,62 @@ def deliver_track(project_root: str, shot: str, version: int = 1,
             "files": {k: os.path.basename(p) for k, p in files.items()},
             "summary": {k: manifest[k] for k in ("plate", "camera", "lens", "solve")},
             "cones": manifest["cones"]["names"], "warnings": manifest.get("warnings", [])}
+
+
+@mcp.tool()
+def export_pointcloud(project_root: str, shot: str, version: int = 1,
+                      frame_step: int = 0, overwrite: bool = False) -> dict:
+    """(Re)write track/vNNN/pointcloud.json for an existing complete delivery
+    (deliver_track writes it already; use this for older deliveries).
+
+    Opens the delivery's .sni (refuses if the open scene has unsaved changes),
+    reads every solved camera tracker: world position, solve error, far flag and
+    u,v as render-image pixels (camera.render_resolution, origin top-left) on the
+    sampled frames, keyed by plate frame number. frame_step: 0 = auto (every
+    frame), N = every Nth frame plus first, middle and last; only sampled frames
+    have 2D data (sampling.frames). Refuses an existing pointcloud.json unless
+    overwrite=True. Updates only manifest files.pointcloud. Never saves the scene."""
+    import json
+    import re
+    _refuse_if_crashing()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", shot or ""):
+        raise BridgeError("shot must be a plain name (letters, digits, _ . -)")
+    if version < 1:
+        raise BridgeError("version must be >= 1")
+    if frame_step < 0:
+        raise BridgeError("frame_step must be >= 0 (0 = auto)")
+    v = f"v{version:03d}"
+    tdir = os.path.join(os.path.abspath(project_root), "shots", shot, "track", v)
+    mpath = os.path.join(tdir, "manifest.json")
+    if not os.path.isfile(mpath):
+        raise BridgeError(f"no track delivery manifest at {mpath}; run deliver_track first")
+    man = json.load(open(mpath, encoding="utf-8"))
+    if man.get("status") != "complete":
+        raise BridgeError(f"track delivery {v} is not complete (status {man.get('status')!r})")
+    if bridge.call(lambda h: h.HasChanged()):
+        raise BridgeError("the open scene has unsaved changes; save it first "
+                          "(export_pointcloud opens the delivered .sni)")
+    out_path = os.path.join(tdir, "pointcloud.json")
+    if os.path.exists(out_path) and not overwrite:
+        raise BridgeError(f"{out_path} exists; pass overwrite=true to replace it")
+    sni = os.path.join(tdir, man["files"]["sni"])
+    op = open_scene(sni)
+    if not op.get("opened"):
+        raise BridgeError(f"could not open the delivered scene: {op}")
+    step = frame_step or POINTCLOUD_AUTO_STEP
+    frames = man["plate"]["frames"]
+    size = man["camera"]["render_resolution"]
+    pc = bridge.call(lambda h: _scene_pointcloud(h, step, frames, size, shot, v))
+    _write_json_atomic(out_path, pc)
+    man = json.load(open(mpath, encoding="utf-8"))
+    man.setdefault("files", {})["pointcloud"] = "pointcloud.json"
+    _write_json_atomic(mpath, man)
+    out = {"written": True, "path": out_path, "trackers": len(pc["trackers"]),
+           "sampling": {"step": step, "count": len(pc["sampling"]["frames"])},
+           "image_size": pc["image_size"], "scene_file": op.get("scene_file")}
+    if bridge.call(lambda h: h.HasChanged()):
+        out["warning"] = "the scene reports unsaved changes after reading (nothing was saved)"
+    return out
 
 
 # ------------------------------------------------------------ Nuke comp (headless)

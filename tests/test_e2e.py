@@ -96,6 +96,52 @@ async def nuke_comp_checks(s, proj, shot, distorted):
     check(f"handoff ({tag}): refuses to overwrite", err and "overwrite" in str(v), v)
 
 
+async def pointcloud_checks(s, proj, shot, tag):
+    """pointcloud.json written by deliver_track, and export_pointcloud's guards."""
+    vdir = os.path.join(proj, "shots", shot, "track", "v001")
+    man = json.load(open(os.path.join(vdir, "manifest.json")))
+    pp = os.path.join(vdir, "pointcloud.json")
+    pc = json.load(open(pp)) if os.path.isfile(pp) else {}
+    check(f"pointcloud ({tag}): written, manifest points to it",
+          bool(pc) and man["files"].get("pointcloud") == "pointcloud.json", man["files"])
+    if not pc:
+        return
+    a, b = man["plate"]["frames"]
+    check(f"pointcloud ({tag}): image_size is the render resolution, frames are the plate's",
+          pc["image_size"] == man["camera"]["render_resolution"] and pc["frames"] == [a, b],
+          (pc["image_size"], pc["frames"]))
+    sampled = set(pc["sampling"]["frames"])
+    check(f"pointcloud ({tag}): every uv key is a sampled plate frame, pixels inside the image",
+          pc["trackers"] and all(a <= int(k) <= b and int(k) in sampled
+                                 and 0 <= x <= pc["image_size"][0] and 0 <= y <= pc["image_size"][1]
+                                 for t in pc["trackers"] for k, (x, y) in t["uv"].items()),
+          len(pc["trackers"]))
+    cone = man["cones"]["names"][0][len("cone_"):]
+    err, w = await call(s, "run_python", code="[x for x in hlev.Cameras()[0].Trackers() "
+                        f"if x.Get('nm') == {cone!r}][0].Get('wvec')")
+    w = w.get("result") if isinstance(w, dict) else w
+    t = next((t for t in pc["trackers"] if t["name"] == cone), None)
+    check(f"pointcloud ({tag}): a cone tracker's pos is its live wvec",
+          not err and t is not None and max(abs(p - q) for p, q in zip(t["pos"], w)) < 1e-6, (t and t["pos"], w))
+    err, st = await call(s, "status")
+    check(f"pointcloud ({tag}): delivery leaves no unsaved changes", st.get("unsaved_changes") is False, st)
+    # export_pointcloud: rewrite on a clean scene, then the guards
+    err, v = await call(s, "export_pointcloud", project_root=proj, shot=shot, overwrite=True)
+    pc2 = json.load(open(pp)) if os.path.isfile(pp) else {}
+    check(f"export_pointcloud ({tag}): rewrites the same trackers and frames, no unsaved changes",
+          not err and "warning" not in v and len(pc2.get("trackers", [])) == len(pc["trackers"])
+          and pc2["sampling"] == pc["sampling"], v)
+    err, v = await call(s, "set_attr", kind="tracker", attr="nm", value=cone + "_dirty", name=cone,
+                        object=man["camera"]["name"], undo_title="e2e dirty for pointcloud")
+    err, v = await call(s, "export_pointcloud", project_root=proj, shot=shot, overwrite=True)
+    check(f"export_pointcloud ({tag}): refuses with unsaved changes", err and "unsaved changes" in str(v), v)
+    await call(s, "run_python", code="hlev.Undo()\nhlev.ClearChanged()")
+    err, st = await call(s, "status")
+    err, v = await call(s, "export_pointcloud", project_root=proj, shot=shot)
+    check(f"export_pointcloud ({tag}): refuses to overwrite (scene clean)",
+          st.get("unsaved_changes") is False and err and "overwrite" in str(v), (st, v))
+
+
 async def main():
     assert not syn_pids(), "close SynthEyes before running this test"
     params = StdioServerParameters(
@@ -112,7 +158,8 @@ async def main():
                       "save_scene", "prune_trackers", "set_dialog_value",
                       "save_image_sequence", "add_layout_cones", "export_layout_alembic",
                       "lens_state", "apply_lens_workflow", "deliver_track",
-                      "build_nuke_comp", "nuke_comp_status", "write_handoff"]:
+                      "build_nuke_comp", "nuke_comp_status", "write_handoff",
+                      "export_pointcloud"]:
                 check(f"tool registered: {t}", t in tools)
 
             err, st = await call(s, "status")
@@ -524,6 +571,8 @@ async def main():
                           not err and man["camera"].get("name") and man["solve"].get("grade")
                           in ("good", "review", "fix")
                           and (man["solve"]["grade"] == "good") == ("warning" not in man["solve"]), man.get("solve"))
+                    if not err:
+                        await pointcloud_checks(s, proj, "sh010", "undistorted")
                     err, v = await call(s, "deliver_track", project_root=proj, shot="sh010")
                     check("deliver_track refuses a non-empty version folder", err and "already has files" in str(v), v)
                     err, v = await call(s, "build_nuke_comp", project_root=proj, shot="nosuchshot")
@@ -570,6 +619,8 @@ async def main():
                       and man["lens"]["prelens_sni"] == "sh020_track_v001_prelens.sni"
                       and man["lens"]["nuke"].startswith("nuke .nk holds LensDistortion2")
                       and len(man["cones"]["picked"]) == 12, man or v)
+                if not err:
+                    await pointcloud_checks(s, lproj, "sh020", "distorted")
                 if os.environ.get("SYN_TEST_NUKE") and not err:
                     await nuke_comp_checks(s, lproj, "sh020", distorted=True)
                 err, v = await call(s, "open_scene", path=pre)

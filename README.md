@@ -55,8 +55,9 @@ After a SynthEyes upgrade, re-copy SyPy3 (same `Copy-Item` as above) and update 
 | Session | `status`, `launch`, `disconnect`, `close_syntheyes` |
 | Scene | `scene_summary`, `list_objects`, `new_scene_and_shot`, `add_shot`, `open_scene`, `save_scene` |
 | Data | `get_attr`, `get_attr_frames`, `set_attr` (undoable) |
-| Actions & dialogs | `list_actions`, `run_action`, `popup_info`, `popup_click`, `set_ui` |
-| Output | `export` (waits for the file), `save_scene` |
+| Solve cleanup | `prune_trackers` (delete trackers over an `errorHpix` threshold; dry-run by default, capped, one undo step) |
+| Actions & dialogs | `list_actions`, `run_action`, `popup_info`, `popup_click`, `set_dialog_value` (text, numbers, checkboxes, dropdowns, file-dialog names), `set_ui` |
+| Output | `export` (waits for the file), `save_scene`, `save_image_sequence` (undistorted/processed frames as PNG/EXR/JPG/...; waits, verifies count) |
 | Escape hatch | `run_python` (live `hlev`, persistent namespace, optional undo block) |
 
 The server sends clients an `instructions` string listing the key Sizzle

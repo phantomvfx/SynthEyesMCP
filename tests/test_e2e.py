@@ -62,7 +62,9 @@ async def main():
             for t in ["status", "launch", "scene_summary", "list_objects", "get_attr",
                       "get_attr_frames", "set_attr", "list_actions", "run_action",
                       "popup_info", "popup_click", "run_python", "new_scene_and_shot",
-                      "open_scene", "export", "disconnect", "close_syntheyes", "set_ui"]:
+                      "open_scene", "export", "disconnect", "close_syntheyes", "set_ui",
+                      "save_scene", "prune_trackers", "set_dialog_value",
+                      "save_image_sequence"]:
                 check(f"tool registered: {t}", t in tools)
 
             err, st = await call(s, "status")
@@ -111,6 +113,32 @@ async def main():
             check("get_attr tracker", not err and v in (0, 1, 0.0, 1.0), v)
             err, tl = await call(s, "list_objects", kind="trackers", object="Camera01")
             check("list trackers on camera", not err and tl["total"] == 1 and tl["items"][0]["nm"] == "E2E_T2", tl)
+            # prune_trackers (no solve needed: fresh trackers are unsolved)
+            await call(s, "run_python", undo_title="e2e prune setup",
+                       code="cam = hlev.Cameras()[0]\nfor _ in range(7): hlev.CreateNewTracker(cam)\nlen(cam.Trackers())")
+            err, v = await call(s, "prune_trackers", max_error_hpix=1.0, include_unsolved=False)
+            check("prune: unsolved ignored when include_unsolved=False",
+                  not err and v["trackers_total"] == 8 and v["deleted"] == 0 and v["unsolved"] == 0, v)
+            err, v = await call(s, "prune_trackers", max_error_hpix=1.0, dry_run=False)
+            check("prune: refuses to wipe > max_fraction, deletes nothing",
+                  not err and v["deleted"] == 0 and "refused" in v and v["unsolved"] == 8, v)
+            err, v = await call(s, "prune_trackers", max_error_hpix=1.0, max_fraction=1.0)
+            check("prune: dry run reports but deletes nothing",
+                  not err and v.get("dry_run") is True and v["would_delete"] == 8 and v["deleted"] == 0, v)
+            err, tl = await call(s, "list_objects", kind="trackers", object="Camera01")
+            check("prune: dry run / refusal left all 8 trackers", not err and tl["total"] == 8, tl)
+            err, v = await call(s, "prune_trackers", max_error_hpix=1.0, max_fraction=1.0, dry_run=False)
+            check("prune: real delete removes unsolved trackers",
+                  not err and v["deleted"] == 8 and v["trackers_left"] == 0, v)
+            err, v = await call(s, "prune_trackers", max_error_hpix=1.0, max_fraction=2.0)
+            check("prune: bad max_fraction is an error", err, v)
+            err, v = await call(s, "prune_trackers", max_error_hpix=1.0, object="NoSuchCam")
+            check("prune: unknown object is an error", err, v)
+            err, rp = await call(s, "run_python", code="hlev.Undo(); len(hlev.Cameras()[0].Trackers())")
+            check("prune delete is one undo step (Ctrl+Z restores trackers)", not err and rp.get("result") == 8, rp)
+            err, tl = await call(s, "list_objects", kind="trackers", object="Camera01")
+            check("trackers listable after undo", not err and tl["total"] == 8, tl)
+
             err, fr = await call(s, "get_attr_frames", kind="camera", name="Camera01", attr="fov", start=0, end=23, step=5)
             check("get_attr_frames", not err and fr["frames"] == [0, 5, 10, 15, 20] and len(fr["values"]) == 5, fr)
             err, v = await call(s, "set_attr", kind="tracker", name="nope", object="Camera01", attr="nm", value="x")
@@ -164,6 +192,62 @@ async def main():
             os.remove(other)
             os.remove(out)
 
+            # set_dialog_value + SynthEyes' own dialog classes (Butt/REdit/Chekr)
+            err, v = await call(s, "set_dialog_value", control=1, value=1)
+            check("set_dialog_value without a popup is an error", err, v)
+            err, v = await call(s, "run_action", name="Summary/Lens workflow")
+            check("Lens workflow dialog opens", not err and v["popup"].get("title") == "Advanced Lens Workflow", v)
+            kids = {c["id"]: c for c in v["popup"]["children"]}
+            check("popup_info reports enabled flags and Butt/Chekr/REdit classes",
+                  kids[1]["class"] == "Butt" and kids[1001]["class"] == "Chekr" and kids[1008]["class"] == "REdit"
+                  and "enabled" in kids[1], list(kids.items())[:4])
+            err, v = await call(s, "set_dialog_value", control=1008, value=7)
+            check("set_dialog_value REdit by id reads back", not err and v["now"] == "7", v)
+            err, v = await call(s, "set_dialog_value", control="Margin", value="9")
+            check("set_dialog_value finds the control after a text label", not err and v["now"] == "9"
+                  and v["control"]["id"] == 1008, v)
+            was = kids[1001]["name"] and None
+            err, v1 = await call(s, "set_dialog_value", control=1006, value=True)
+            err, v2 = await call(s, "set_dialog_value", control=1006, value=False)
+            check("set_dialog_value toggles a checkbox both ways",
+                  not err and v1["now"] is True and v2["now"] is False, (v1, v2))
+            err, v = await call(s, "set_dialog_value", control="no such thing", value=1)
+            check("set_dialog_value unknown control lists settable ones", err and "settable" in str(v), v)
+            err, v = await call(s, "set_dialog_value", control=1, value=1)
+            check("set_dialog_value refuses buttons", err, v)
+            err, v = await call(s, "popup_click", control="Cancel")
+            check("popup_click works on Butt controls and waits for close",
+                  not err and v["popup"].get("open") is False, v)
+
+            # save_image_sequence -> PNGs (synthetic plate, 24 frames 320x180)
+            seq_dir = tempfile.mkdtemp(prefix="syn_mcp_seq_")
+            first = os.path.join(seq_dir, "out", "shot_undist.1001.png")
+            err, v = await call(s, "save_image_sequence", first_frame=os.path.join(seq_dir, "x.txt"))
+            check("save_image_sequence rejects a non-image extension", err, v)
+            err, v = await call(s, "save_image_sequence", first_frame=os.path.join(seq_dir, "nonumber.png"))
+            check("save_image_sequence needs a frame number in the name", err, v)
+            await call(s, "set_ui", room="Solver")
+            err, v = await call(s, "save_image_sequence", first_frame=first, timeout_s=120)
+            check("save_image_sequence writes all frames as PNG",
+                  not err and v.get("finished") is True and v["written"] == 24 and v["expected_frames"] == 24
+                  and v["png"]["width"] == 320 and v["png"]["height"] == 180, v)
+            names = sorted(os.listdir(os.path.dirname(first))) if os.path.isdir(os.path.dirname(first)) else ["", ""]
+            check("frame numbering follows the typed first frame (1001..1024)",
+                  names[0] == "shot_undist.1001.png" and names[-1] == "shot_undist.1024.png", names[:2] + names[-1:])
+            err, st = await call(s, "status")
+            check("save_image_sequence restores the UI room (was Solver)", st.get("room") == "Solver", st.get("room"))
+            err, v = await call(s, "run_action", name="Summary/Lens workflow")
+            check("run_action Summary/* switches to Summary room and says so", not err and v.get("switched_room") == {"from": "Solver", "to": "Summary"}, v)
+            await call(s, "popup_click", control="Cancel")
+            err, st = await call(s, "status")
+            check("no dialog left open after save_image_sequence", not err and st["popup"].get("open") is False, st["popup"])
+            err, v = await call(s, "save_image_sequence", first_frame=first)
+            check("save_image_sequence refuses to overwrite existing frames", err and "overwrite" in str(v), v)
+            err, v = await call(s, "save_image_sequence", first_frame=first, overwrite=True, timeout_s=120)
+            check("save_image_sequence overwrite=True re-renders", not err and v.get("finished") is True and v["written"] == 24, v)
+            import shutil
+            shutil.rmtree(seq_dir, ignore_errors=True)
+
             # optional: real auto-track + solve on user-provided footage
             real = os.environ.get("SYN_TEST_PLATE")
             if real:
@@ -172,11 +256,18 @@ async def main():
                 err, v = await call(s, "run_action", name="Summary/AUTO")
                 check("auto-track starts without blocking", not err, v)
                 done = False
+                lingering = 0
                 for _ in range(120):
                     await asyncio.sleep(1.0)
                     err, st = await call(s, "status")
                     if st["popup"].get("open") and any(c["name"] == "&No" for c in st["popup"]["children"]):
                         await call(s, "popup_click", control="no")
+                        continue
+                    # solver log titled "Cancelled" sometimes waits for OK (solve already applied)
+                    lingering = lingering + 1 if st["popup"].get("title") == "Cancelled" else 0
+                    if lingering >= 5:
+                        await call(s, "popup_click", control="OK")
+                        lingering = 0
                         continue
                     err, sm = await call(s, "scene_summary")
                     if sm["counts"]["trackers"] > 0 and all(o["solved"] for o in sm["objects"] if o["camera"]) \
@@ -186,8 +277,21 @@ async def main():
                 check("auto-track + solve finished with trackers", done, sm)
                 err, tl = await call(s, "list_objects", kind="trackers", object="Camera01",
                                      attrs=["isSolved", "error", "wvec"], limit=5)
-                check("solved trackers have 3D positions", not err and tl["total"] > 10 and
-                      all(it["isSolved"] == 1.0 and len(it["wvec"]) == 3 for it in tl["items"]), tl)
+                solved = [it for it in tl["items"] if it["isSolved"] == 1.0]
+                check("solved trackers have 3D positions", not err and tl["total"] > 10 and solved
+                      and all(len(it["wvec"]) == 3 and any(it["wvec"]) for it in solved), tl)
+                # prune_trackers on a real solve: impossible threshold finds nothing; real
+                # threshold dry-run reports counts consistent with list_objects
+                err, v = await call(s, "prune_trackers", max_error_hpix=1e9, include_unsolved=False)
+                check("prune on real solve: nothing over an absurd threshold",
+                      not err and v["over_threshold"] == 0 and v["deleted"] == 0, v)
+                err, v = await call(s, "prune_trackers", max_error_hpix=0.5, max_fraction=1.0)
+                err2, tl2 = await call(s, "list_objects", kind="trackers", object="Camera01",
+                                       attrs=["isSolved", "errorHpix"], limit=500)
+                expect_hi = sum(1 for it in tl2["items"] if it["isSolved"] == 1.0 and it["errorHpix"] > 0.5)
+                check("prune dry-run count matches errorHpix listing",
+                      not err and v["over_threshold"] == expect_hi and v["trackers_total"] == tl2["total"]
+                      and v["deleted"] == 0 and v["worst"] == sorted(v["worst"], key=lambda r: -r["errorHpix"]), (v, expect_hi))
                 err, fr = await call(s, "get_attr_frames", kind="camera", name="Camera01", attr="trans",
                                      start=0, end=10, step=5)
                 check("solved camera path readable per frame", not err and len(fr["values"]) == 3

@@ -22,12 +22,13 @@ import os
 import sys
 import time
 import traceback
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 from mcp.server.fastmcp import FastMCP
 
 from bridge import Bridge, BridgeError, Config, bridge, to_json  # patches SyPy3
 import SyPy3
+import win32dlg
 
 INSTRUCTIONS = """\
 Controls a local SynthEyes Pro (camera/object tracking) through SyPy3.
@@ -50,9 +51,13 @@ tracker names repeat across objects.
 
 KEY SIZZLE ATTRIBUTES (SizzleManual.pdf in the SynthEyes Documentation folder)
 - tracker: nm, u / v (2D position on current frame, -1..1), isEnabled, isSolved,
-  isFar, error (RMS 2D error), wx/wy/wz/wvec (solved world 3D pos), ox/oy/oz
+  isFar, errorHpix (solve error in hpix: the user-visible unit; use this),
+  error (same error in normalized U units, NOT pixels), wx/wy/wz/wvec (solved world 3D pos), ox/oy/oz
   (position relative to host camera/object), isSeed, isZWT, obj, shot, isDone.
-- camera/object ("OBJ"): nm, isCamera, isSolved, isFOVSolved, fov, fl, trans
+- camera/object ("OBJ"): nm, isCamera, isSolved, isFOVSolved, rmserr (overall
+  solve error, hpix), lensMode (0=known: fov is held, 1=fixed: solver solves
+  one FOV [default], 2=zoom, 3=estimate from seed), fov, fl, mode (solve mode,
+  settable), trans
   (solved transform; per-frame, read with get_attr_frames), x/y/z, rx/ry/rz,
   shot, cam, isSelected, color.  trans returns an XFM: rows + pos.
 - shot: nm (file), length, start, height, width, aspect, cam, imageName.
@@ -138,20 +143,41 @@ def _coerce(val: Any) -> Any:
     return val
 
 
+def _dialogs() -> list:
+    try:
+        return win32dlg.dialogs(bridge.pid)
+    except Exception:
+        return []
+
+
 def _popup(h) -> dict:
     try:
         w = h.Popup()
         if not w.IsValid():
-            return {"open": False}
-        children = []
-        for c in w.BreadthFirst()[1:80]:
-            children.append({"name": c.Name(), "class": c.Class(), "id": c.ID()})
-        return {"open": True, "title": w.Name(), "class": w.Class(),
-                "children": children}
+            res: dict = {"open": False}
+        else:
+            children = []
+            for c in w.BreadthFirst()[1:200]:
+                children.append({"name": c.Name(), "class": c.Class(), "id": c.ID(),
+                                 "enabled": bool(c.IsEnabled())})
+            res = {"open": True, "title": w.Name(), "class": w.Class(),
+                   "enabled": bool(w.IsEnabled()), "children": children}
     except BridgeError:
         raise
     except Exception as e:
         return {"open": False, "note": _err(e)}
+    # SyPy reports one dialog; SynthEyes can stack two (the one SyPy returns
+    # may be disabled underneath a question). Report all of them when it matters.
+    dl = _dialogs()
+    if len(dl) > 1 or (dl and not res["open"]) or (res["open"] and not res["enabled"]):
+        res["dialogs"] = [{"title": d["title"], "enabled": d["enabled"]} for d in dl]
+        active = [d for d in dl if d["enabled"] and d["title"] != res.get("title")]
+        if active and (not res["open"] or not res["enabled"]):
+            res["blocked_by"] = active[0]["title"]
+            res["hint"] = ("another dialog is on top waiting for an answer; "
+                           "answer it with popup_click(control, "
+                           f"dialog={active[0]['title']!r})")
+    return res
 
 
 def _status_text(h) -> Optional[str]:
@@ -360,6 +386,75 @@ def set_attr(kind: str, attr: str, value: Any, name: str = "",
 
 
 @mcp.tool()
+def prune_trackers(max_error_hpix: float, object: str = "",
+                   include_unsolved: bool = True, dry_run: bool = True,
+                   max_fraction: float = 0.25, undo_title: str = "") -> dict:
+    """Delete trackers whose solved error is too high (then re-solve yourself).
+
+    Targets trackers with `errorHpix` > max_error_hpix (hpix, the unit shown in
+    SynthEyes) and, if include_unsolved, trackers that did not solve. object:
+    camera/object name (default: first camera). dry_run=True (the default) only
+    reports what WOULD go: counts, the worst 20 and their errors. Review that,
+    then call again with dry_run=False. The delete is one undo block. It refuses
+    (deleting nothing) if it would remove more than max_fraction of the
+    object's trackers; raise max_fraction only with the artist's agreement.
+    After deleting, run_action("Any/Go!") to re-solve and re-check `rmserr`:
+    deleting trackers does not update the solve by itself.
+    """
+    if not 0 < max_fraction <= 1:
+        raise BridgeError("max_fraction must be in (0, 1]")
+    title = undo_title or f"MCP prune trackers > {max_error_hpix:g} hpix"
+
+    def q(h):
+        if object:
+            host = h.FindObjByName(object)
+            if host is None:
+                raise BridgeError(f"no camera/object named {object!r}")
+        else:
+            cams = h.Cameras()
+            if not cams:
+                raise BridgeError("no camera in the scene")
+            host = cams[0]
+        trs = host.Trackers()
+        total = len(trs)
+        high, unsolved = [], []
+        for t in trs:
+            if t.Get("isSolved") == 1.0:
+                err = t.Get("errorHpix")
+                if isinstance(err, (int, float)) and err > max_error_hpix:
+                    high.append((err, t))
+            elif include_unsolved:
+                unsolved.append(t)
+        high.sort(key=lambda p: -p[0])
+        n = len(high) + len(unsolved)
+        res = {
+            "object": host.Get("nm"), "trackers_total": total,
+            "over_threshold": len(high), "unsolved": len(unsolved),
+            "would_delete" if dry_run else "targeted": n,
+            "fraction": round(n / total, 3) if total else 0.0,
+            "worst": [{"nm": t.Get("nm"), "errorHpix": round(e, 3)}
+                      for e, t in high[:20]],
+        }
+        if n == 0:
+            return {**res, "deleted": 0}
+        if n > max_fraction * total:
+            return {**res, "deleted": 0, "refused":
+                    f"would remove {n}/{total} trackers (> max_fraction "
+                    f"{max_fraction}); raise the threshold, or pass a higher "
+                    "max_fraction with the artist's agreement"}
+        if dry_run:
+            return {**res, "deleted": 0, "dry_run": True}
+        with Bridge.undo(h, title):
+            for _, t in high:
+                h.Delete(t)
+            for t in unsolved:
+                h.Delete(t)
+        return {**res, "deleted": n, "trackers_left": len(host.Trackers()),
+                "next": "re-solve (Any/Go!) and re-check rmserr"}
+    return bridge.call(q)
+
+
+@mcp.tool()
 def list_actions(filter: str = "", limit: int = 100) -> dict:
     """Search SynthEyes' ~600 named actions (buttons, menu items). Names look
     like "Summary/AUTO", "Any/Go!", "Solve/Clear". `filter` is a
@@ -372,6 +467,18 @@ def list_actions(filter: str = "", limit: int = 100) -> dict:
     return bridge.call(q)
 
 
+def _ensure_room_for(h, action: str) -> Optional[str]:
+    """Panel-button actions named "Summary/..." only exist while the Summary room
+    is showing (clicking them elsewhere silently does nothing). Switch to it and
+    return the room to restore, or None if nothing changed."""
+    if action.startswith("Summary/"):
+        prev = h.Room()
+        if prev != "Summary":
+            h.SetRoom("Summary")
+            return prev
+    return None
+
+
 @mcp.tool()
 def run_action(name: str, wait: bool = False) -> dict:
     """Perform a named action (see list_actions). By default returns right
@@ -382,6 +489,7 @@ def run_action(name: str, wait: bool = False) -> dict:
         idno = h.ActionID(name)
         if idno <= 0:
             raise BridgeError(f"unknown action {name!r}; use list_actions")
+        switched = _ensure_room_for(h, name)
         if idno < 30000:      # control-panel button
             w = h.Main().ByID(idno)
             w.ClickAndWait() if wait else w.ClickAndContinue()
@@ -391,8 +499,11 @@ def run_action(name: str, wait: bool = False) -> dict:
             h.PerformActionByIDAndContinue(idno)
         if not wait:
             time.sleep(0.5)   # let any dialog the action raises actually appear
-        return {"action": name, "id": idno, "waited": wait, "popup": _popup(h),
-                "status_text": _status_text(h)}
+        res = {"action": name, "id": idno, "waited": wait, "popup": _popup(h),
+               "status_text": _status_text(h)}
+        if switched:
+            res["switched_room"] = {"from": switched, "to": "Summary"}
+        return res
     return bridge.call(q)
 
 
@@ -402,31 +513,395 @@ def popup_info() -> dict:
     return bridge.call(lambda h: _popup(h))
 
 
+BUTTON_CLASSES = ("Button", "Butt")            # Win32 buttons / SynthEyes' own
+STATIC_CLASSES = ("Textr", "Groupr", "Static")  # labels, never the target
+SETTABLE_CLASSES = ("REdit", "Edit", "Spinner", "Chekr", "Boxer", "ComboBox",
+                    "ListBox")
+# Clicking these normally ends (or advances) the dialog: give it time to react.
+_CLOSING_LABELS = {"ok", "cancel", "close", "yes", "no", "start", "done",
+                   "save", "open", "stop"}
+
+
+def _norm(s: Any) -> str:
+    return str(s).replace("&", "").strip().lower()
+
+
+def _is_id(control: Any) -> bool:
+    return isinstance(control, int) or str(control).strip().lstrip("-").isdigit()
+
+
+def _find_controls(p, control: Any, classes: Optional[tuple] = None) -> list:
+    """Controls of popup `p` matching `control`: a numeric id, a control's own
+    label, or (if none) the first non-label control after a matching text label."""
+    ctrls = p.BreadthFirst()[1:]
+    if _is_id(control):
+        cid = int(control)
+        hits = [c for c in ctrls if c.ID() == cid]
+        if classes:
+            hits = [c for c in hits if c.Class() in classes] or hits
+        return hits
+    want = _norm(control)
+    hits = [c for c in ctrls if c.Class() not in STATIC_CLASSES
+            and _norm(c.Name()) == want and (not classes or c.Class() in classes)]
+    if not hits:
+        for i, c in enumerate(ctrls):
+            if c.Class() == "Textr" and _norm(c.Name()) == want:
+                for d in ctrls[i + 1:]:
+                    if d.Class() not in STATIC_CLASSES:
+                        if not classes or d.Class() in classes:
+                            hits.append(d)
+                        break
+    if any(c.Class() == "REdit" for c in hits):      # REdit wraps an inner Edit
+        hits = [c for c in hits if c.Class() != "Edit"]
+    return hits
+
+
+def _read_control(c) -> Any:
+    cls = c.Class()
+    if cls == "Chekr":
+        return bool(c.IsChecked())
+    if cls == "Spinner":
+        try:
+            return float(c.Name())
+        except ValueError:
+            return c.Name()
+    if cls in ("Boxer", "ComboBox", "ListBox"):
+        try:
+            return c.Option()
+        except Exception:
+            return c.Name()
+    return c.Name()
+
+
+def _describe(c) -> dict:
+    return {"class": c.Class(), "name": c.Name(), "id": c.ID(),
+            "enabled": bool(c.IsEnabled())}
+
+
+def _settle(h, before_title: Optional[str], expect: str = "none") -> dict:
+    """Popup state after a click. SynthEyes script dialogs and Windows file
+    dialogs react a beat late, so wait for the expected change: "closes" (OK,
+    Cancel...: dialog gone or replaced), "opens" ("..." style: a different dialog
+    appears, up to 4 s) or "none" (brief settle only)."""
+    deadline = time.time() + {"closes": 2.0, "opens": 4.0}.get(expect, 0.25)
+    time.sleep(0.15)
+    while True:
+        pop = _popup(h)
+        if expect == "closes":
+            done = (not pop.get("open")) or pop.get("title") != before_title
+        elif expect == "opens":
+            done = pop.get("open") and pop.get("title") != before_title
+        else:
+            done = False
+        if done or time.time() >= deadline:
+            return pop
+        time.sleep(0.15)
+
+
 @mcp.tool()
-def popup_click(control: str) -> dict:
-    """Click a button in the active popup by its label ("Yes", "OK", "Cancel";
-    case-insensitive, accelerator '&' ignored) or by numeric id from
-    popup_info. Does not wait. Note progress dialogs (e.g. "Computing Blips")
-    count as popups and their Stop button cancels the job: for those, wait."""
+def popup_click(control: Union[str, int], dialog: str = "") -> dict:
+    """Click a button in the active popup by its label ("Yes", "OK", "Cancel",
+    "..."; case-insensitive, accelerator '&' ignored) or by numeric id from
+    popup_info (use the id for buttons with no label). Works on both Windows
+    buttons and SynthEyes' own ("Butt") ones. For OK/Cancel/Close/Start-type
+    buttons it waits up to 2 s for the dialog to react, so the returned
+    `popup` is current. Note progress dialogs (e.g. "Computing Blips") count as
+    popups and their Stop button cancels the job: for those, wait.
+
+    dialog: title of a specific dialog, for when popup_info reports
+    `blocked_by` (SynthEyes stacked two dialogs and the question on top is not
+    the one SyPy returns). Then only standard Windows buttons, by label."""
+    def by_title(h):
+        dl = _dialogs()
+        match = [d for d in dl if d["title"].strip().lower() == dialog.strip().lower()]
+        if not match:
+            raise BridgeError(f"no dialog titled {dialog!r}; open: {[d['title'] for d in dl]}")
+        try:
+            label = win32dlg.click_button(match[0]["hwnd"], str(control))
+        except LookupError as e:
+            raise BridgeError(str(e))
+        time.sleep(0.6)
+        return {"clicked": label, "dialog": match[0]["title"], "popup": _popup(h)}
+
+    def q(h):
+        p = h.Popup()
+        if dialog and (not p.IsValid() or p.Name().strip().lower() != dialog.strip().lower()
+                       or not p.IsEnabled()):
+            return by_title(h)
+        if not p.IsValid():
+            raise BridgeError("no popup is open")
+        title = p.Name()
+        hits = _find_controls(p, control)
+        hits = [c for c in hits if c.Class() in BUTTON_CLASSES] or \
+               (hits if _is_id(control) else [])
+        if not hits:
+            names = [c.Name() for c in p.BreadthFirst()[1:]
+                     if c.Class() in BUTTON_CLASSES]
+            raise BridgeError(f"no button {control!r} in popup; buttons: {names}")
+        target = hits[0]
+        label = target.Name()
+        target.ClickAndContinue()
+        if label.strip().endswith("..."):
+            expect = "opens"
+        elif _norm(label) in _CLOSING_LABELS:
+            expect = "closes"
+        else:
+            expect = "none"
+        return {"clicked": label, "popup": _settle(h, title, expect)}
+    return bridge.call(q)
+
+
+@mcp.tool()
+def set_dialog_value(control: Union[str, int], value: Any, index: int = 0) -> dict:
+    """Set a field in the active popup: text/number boxes, spinners, checkboxes
+    and drop-down lists, including Windows file dialogs' filename box.
+
+    control: numeric id from popup_info (most reliable; many controls share
+    names or have none), or the control's own label, or the text label printed
+    next to it ("Gamma", "Margin"). index picks among several matches.
+    value: str for edits, number for spinners/edits, bool for checkboxes, str
+    (option text) or int (option number) for drop-downs.
+    Returns the control, what it reads back as (`now`) and the popup state.
+    Buttons are not settable: use popup_click. Always check `now`."""
     def q(h):
         p = h.Popup()
         if not p.IsValid():
             raise BridgeError("no popup is open")
-        norm = lambda s: s.replace("&", "").strip().lower()
-        want = norm(control)
-        target = None
-        for c in p.BreadthFirst()[1:]:
-            if (control.isdigit() and c.ID() == int(control)) or \
-               (not control.isdigit() and c.Class() == "Button" and norm(c.Name()) == want):
-                target = c
-                break
-        if target is None:
-            names = [c.Name() for c in p.BreadthFirst()[1:] if c.Class() == "Button"]
-            raise BridgeError(f"no button {control!r} in popup; buttons: {names}")
-        label = target.Name()
-        target.ClickAndContinue()
-        return {"clicked": label, "popup": _popup(h)}
+        hits = _find_controls(p, control, SETTABLE_CLASSES)
+        if not hits:
+            avail = [{"id": c.ID(), "class": c.Class(), "name": c.Name()}
+                     for c in p.BreadthFirst()[1:] if c.Class() in SETTABLE_CLASSES]
+            raise BridgeError(f"no settable control {control!r}; settable: {avail}")
+        if index >= len(hits):
+            raise BridgeError(f"index {index} out of range: {len(hits)} match(es)")
+        c = hits[index]
+        cls = c.Class()
+        title = p.Name()
+        if cls == "Chekr":
+            c.SetChecked(1 if value else 0)
+            time.sleep(0.2)
+        elif cls == "Spinner":
+            c.SetSpnValue(float(value))
+        elif cls == "REdit":
+            c.SetEditValue(str(value))
+        elif cls == "Edit":                      # plain Win32 edit (file dialogs)
+            c.SetName(str(value))
+        elif cls in ("Boxer", "ComboBox", "ListBox"):
+            if isinstance(value, int) and not isinstance(value, bool):
+                c.SetOptionNo(value)
+            elif not c.SetOption(str(value)):
+                n = int(float(c.OptionCount()))
+                raise BridgeError(f"no option {value!r}; options: "
+                                  f"{[c.OptionText(i) for i in range(n)]}")
+        else:
+            raise BridgeError(f"cannot set a {cls!r} control")
+        time.sleep(0.15)
+        pop = _popup(h)
+        return {"control": _describe(c), "set": value, "now": _read_control(c),
+                "popup": {"open": pop.get("open"), "title": pop.get("title")}}
     return bridge.call(q)
+
+
+SEQ_DIALOG = "Save Processed Image Sequence"
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".exr", ".dpx", ".bmp",
+              ".tga", ".cin")
+
+
+def _seq_files(first: str, since: float = 0.0) -> list:
+    """Files in first's folder that belong to its numbered sequence (same prefix
+    and extension, same frame-number width), modified at/after `since`."""
+    import re
+    d, base = os.path.split(first)
+    m = re.match(r"^(.*?)(\d+)(\.[^.]+)$", base)
+    if not m or not os.path.isdir(d):
+        return []
+    pre, num, ext = m.groups()
+    rx = re.compile(r"^" + re.escape(pre) + r"\d{%d}" % len(num) + re.escape(ext) + "$",
+                    re.IGNORECASE)
+    out = []
+    for f in sorted(os.listdir(d)):
+        if rx.match(f):
+            fp = os.path.join(d, f)
+            if os.path.getmtime(fp) >= since:
+                out.append(fp)
+    return out
+
+
+def _png_info(path: str) -> Optional[dict]:
+    try:
+        import struct
+        with open(path, "rb") as f:
+            hd = f.read(26)
+        if hd[:8] != b"\x89PNG\r\n\x1a\n":
+            return None
+        w, hgt = struct.unpack(">II", hd[16:24])
+        ctype = {0: "gray", 2: "rgb", 3: "palette", 4: "gray+alpha", 6: "rgba"}.get(hd[25])
+        return {"width": w, "height": hgt, "bit_depth": hd[24], "color": ctype}
+    except Exception:
+        return None
+
+
+@mcp.tool()
+def save_image_sequence(first_frame: str, rgb: bool = True, alpha: bool = False,
+                        meshes: bool = False, burn_in: bool = False,
+                        prepset: str = "", overwrite: bool = False,
+                        wait: bool = True, timeout_s: float = 600.0) -> dict:
+    """Write the shot's processed image sequence (SynthEyes "Save Sequence":
+    the Image Preprocessor's output, i.e. undistorted/stabilized/adjusted
+    frames) to disk. Needs a shot; undistortion only happens if the Image
+    Preprocessor is set up for it (see the lens workflow in the skill).
+
+    first_frame: full path of the FIRST frame, e.g. D:\\out\\shot_undist.1001.png.
+    The extension picks the format (png, jpg, tif, exr, dpx, ...); the number
+    is the first frame number and sets the padding. Folder is created if
+    missing. Refuses if frames of that sequence already exist unless
+    overwrite=True.
+    rgb/alpha/meshes/burn_in: the dialog's checkboxes. prepset: optional output
+    prepset name to apply while writing.
+    wait=True polls until SynthEyes is done (up to timeout_s) and returns what
+    was written (count, expected, first/last file, PNG size/bit depth).
+    wait=False returns right after Start; poll `status`."""
+    import re
+    path = os.path.abspath(first_frame)
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in IMAGE_EXTS:
+        raise BridgeError(f"extension {ext!r} not supported; use one of {IMAGE_EXTS}")
+    if not re.match(r"^(.*?)(\d+)(\.[^.]+)$", os.path.basename(path)):
+        raise BridgeError("file name needs a frame number, e.g. shot.1001.png")
+    existing = _seq_files(path)
+    if existing and not overwrite:
+        raise BridgeError(f"{len(existing)} frame(s) of this sequence already exist "
+                          f"(e.g. {existing[0]}); pass overwrite=true or use a new name")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    t_start = time.time()
+    room_before: list = [None]
+
+    def restore_room():
+        if room_before[0]:
+            with contextlib.suppress(Exception):
+                bridge.call(lambda h: h.SetRoom(room_before[0]))
+
+    def setup(h):
+        cur = h.Popup()
+        if cur.IsValid():
+            raise BridgeError(f"a dialog is open ({cur.Name()!r}); resolve it first")
+        idno = h.ActionID("Summary/Save sequence")
+        if idno <= 0:
+            raise BridgeError("action 'Summary/Save sequence' not found")
+        room_before[0] = _ensure_room_for(h, "Summary/Save sequence")
+        (h.Main().ByID(idno).ClickAndContinue() if idno < 30000
+         else h.PerformActionByIDAndContinue(idno))
+        pop = _settle(h, None, "opens")
+        if pop.get("title") != SEQ_DIALOG:
+            raise BridgeError(f"expected {SEQ_DIALOG!r}, got {pop}")
+
+        def dlg():
+            p = h.Popup()
+            if not p.IsValid():
+                raise BridgeError("dialog disappeared")
+            return p
+
+        # filename via the standard file dialog
+        dlg().ByID(1334).ClickAndContinue()
+        pop = _settle(h, SEQ_DIALOG, "opens")
+        if not pop.get("open") or pop.get("title") == SEQ_DIALOG:
+            raise BridgeError(f"file dialog did not open: {pop}")
+        fd = h.Popup()
+        edits = [c for c in fd.BreadthFirst()[1:] if c.Class() == "Edit" and c.ID() == 1001]
+        if not edits:
+            raise BridgeError(f"no filename box in {pop.get('title')!r}")
+        edits[0].SetName(path)
+        time.sleep(0.2)
+        if os.path.normcase(edits[0].Name()) != os.path.normcase(path):
+            raise BridgeError(f"could not set filename (reads {edits[0].Name()!r})")
+        fd.ByID(1).ClickAndContinue()
+        for _ in range(4):                       # maybe "replace existing?" prompts
+            pop = _settle(h, pop.get("title"), "closes")
+            if pop.get("title") == SEQ_DIALOG:
+                break
+            yes = [c for c in h.Popup().BreadthFirst()[1:]
+                   if c.Class() in BUTTON_CLASSES and _norm(c.Name()) == "yes"]
+            if not yes:
+                raise BridgeError(f"unexpected dialog after filename: {pop}")
+            yes[0].ClickAndContinue()
+        else:
+            raise BridgeError("save dialog did not return")
+        shown = dlg().ByID(1333).Name()
+        if os.path.normcase(os.path.normpath(shown)) != os.path.normcase(path):
+            raise BridgeError(f"dialog shows file {shown!r}, wanted {path!r}")
+
+        # options
+        applied = {}
+        for label, cid, want in (("rgb", 1346, rgb), ("alpha", 1570, alpha),
+                                 ("meshes", 2250, meshes), ("burn_in", 2352, burn_in)):
+            c = dlg().ByID(cid)
+            if bool(c.IsChecked()) != bool(want):
+                if not c.IsEnabled():
+                    raise BridgeError(f"option {label!r} cannot be changed here "
+                                      "(e.g. the shot has no alpha channel)")
+                c.ClickAndContinue()
+                time.sleep(0.25)
+            applied[label] = bool(dlg().ByID(cid).IsChecked())
+            if applied[label] != bool(want):
+                raise BridgeError(f"could not set option {label!r} to {want}")
+        if prepset:
+            bx = dlg().ByID(1400)
+            if not bx.SetOption(prepset):
+                n = int(float(bx.OptionCount()))
+                raise BridgeError(f"no output prepset {prepset!r}; "
+                                  f"available: {[bx.OptionText(i) for i in range(n)]}")
+        info = ""
+        for c in dlg().BreadthFirst()[1:]:
+            if c.Class() == "Textr" and c.Name().startswith("Output size"):
+                info = c.Name()
+        m = re.search(r"(\d+)x(\d+),\s*(\d+)\s*frames", info)
+        expected = int(m.group(3)) if m else None
+        dlg().ByID(1).ClickAndContinue()          # Start
+        return {"options": applied, "output_size": info,
+                "expected_frames": expected}
+
+    try:
+        started = bridge.call(setup)
+    except Exception:
+        restore_room()
+        raise
+    res = {"first_frame": path, **started, "started": True}
+    if not wait:
+        return res
+
+    deadline = time.time() + timeout_s
+    full_for = 0
+    while True:
+        time.sleep(0.5)
+        pop = bridge.call(lambda h: _popup(h))
+        files = _seq_files(path, t_start - 1)
+        exp = started["expected_frames"]
+        if pop.get("open") and pop.get("title") != SEQ_DIALOG:
+            return {**res, "finished": False, "needs_attention": pop,
+                    "written": len(files)}   # room left as is: a dialog needs you
+        if not pop.get("open"):
+            break
+        if exp and len(files) >= exp:
+            full_for += 1
+            if full_for >= 6:                     # all frames out, dialog lingers
+                bridge.call(lambda h: h.Popup().ByID(2).ClickAndContinue())
+                time.sleep(0.5)
+                break
+        if time.time() > deadline:
+            return {**res, "finished": False, "timed_out": True,
+                    "written": len(files)}
+    restore_room()
+    files = _seq_files(path, t_start - 1)
+    out = {**res, "finished": True, "written": len(files)}
+    if files:
+        out["last_file"] = files[-1]
+        out["bytes_total"] = sum(os.path.getsize(f) for f in files)
+        if ext == ".png":
+            out["png"] = _png_info(files[0])
+    exp = started["expected_frames"]
+    if exp is not None and len(files) != exp:
+        out["warning"] = f"expected {exp} frames, found {len(files)}"
+    return out
 
 
 @mcp.tool()

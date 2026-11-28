@@ -60,9 +60,30 @@ Then poll `status` (about every 1–2 s) and handle `popup`:
 - Any other dialog: show the artist its text (`popup_info`), then decide.
 
 Done when `scene_summary` shows trackers > 0, the camera `solved` is true and
-`popup.open` is false. (150 frames at 720x480 solved in a few seconds.)
-Re-solve after edits with `run_action("Solve/Go!")` or `"Any/Go!"`
-**[manual: names exist, re-solve not exercised]**.
+`popup.open` is false. (150 frames at 720x480 solved in a few seconds; 179
+frames of 2K EXR took ~35 s.) **Do not read QC numbers while a dialog is
+open.** Titles cycle through "Computing Blips", "Creating Initial Solution",
+"Optimizing" and "Cancelled" (a normal solver stage, not a failure) before the
+dialog finally closes; a read taken mid-solve gave `rmserr` 7.5 where the
+finished solve gave 2.3 **[verified]**.
+Sometimes (about 1 run in 3 on the rooftop plate) the solver log dialog titled
+**"Cancelled"** (OK / Cancel / Copy buttons) stays open and waits; the solve is
+already applied. If it has not changed for ~5 s, `popup_click("OK")`.
+If `popup_info` shows `blocked_by`, another SynthEyes dialog is on top: answer
+it with `popup_click(<button>, dialog=<that title>)`.
+Re-solve after edits with `run_action("Any/Go!")` and wait the same way
+(~2 s on an already-tracked 2K shot) **[verified]**.
+
+**Set the lens before auto-solving if the lens is known or can be guessed.**
+Default `lensMode` is 1 (fixed, solver finds one FOV), and on a shot with a
+near-static camera, distant scene and moving actors that can land on absurd
+values (12.8° / 140° FOV seen) and a bad solve. Setting
+`set_attr(kind="camera", name=<cam>, attr="lensMode", value=0)` then
+`attr="fov", value=<degrees>` **before** `Summary/AUTO` holds the lens
+**[verified]**. `lensMode`: 0 known, 1 fixed (default), 2 zoom, 3 known with
+estimate. FOV (deg) from focal length: `2*atan(back_plate_width/(2*fl))`;
+`backPlateWidth` is readable on the shot. A guessed FOV is not a real lens: see
+section 5.
 
 ## 3. QC the solve (always, before export)
 
@@ -91,13 +112,27 @@ Read numbers, don't eyeball: **[verified attribute names]**
 - `run_action("Clean up trackers")` opens SynthEyes's cleanup dialog
   **[manual: action exists, dialog not exercised]**: read it with `popup_info`,
   confirm thresholds with the artist, then `popup_click`.
-- Removing specific bad trackers: `run_python(undo_title="Delete bad trackers",
-  code=...)` using `hlev.Delete(tracker)` on the worst `errorHpix` ones
-  **[manual API; list them to the artist first]**. Everything inside
-  `undo_title` is one Ctrl+Z for the artist.
+- **`prune_trackers(max_error_hpix, object=<cam>)`** **[verified]** deletes
+  trackers above an `errorHpix` threshold (and unsolved ones unless
+  `include_unsolved=false`). Workflow:
+  1. Call it as-is: `dry_run` defaults to true and returns counts, the 20 worst
+     names and errors. Show the artist.
+  2. If they agree, call again with `dry_run=false`. One Ctrl+Z restores.
+  3. It refuses (deletes nothing) if it would take more than `max_fraction`
+     (default 25%) of the trackers. A refusal usually means the problem is
+     upstream (lens, solve mode, a moving subject), not bad trackers: fix that
+     instead of raising the cap. Raise it only with the artist's agreement.
+  4. Deleting does not update the solve: `run_action("Any/Go!")`, wait for the
+     dialog to close, re-run QC.
+- Prune gradually: thresholds like 3.0, then 2.0, then 1.5 hpix, re-solving and
+  re-checking between passes. Trackers you remove at 3.0 change the solve, so
+  one tight pass removes good trackers along with bad ones. Stop at the
+  show's tolerance (about 1 hpix is the usual bar) or when you are down to
+  roughly half the trackers; say how many you removed and why.
+- For other edits, `run_python(undo_title=..., code=...)` with
+  `hlev.Delete(tracker)`; read per-tracker values with `t.Get("errorHpix")`
+  (`GetF(frame, attr)` is for per-frame values and needs the frame first).
 - Re-solve (section 2), then re-run the QC and report before/after numbers.
-- Never delete more than a small fraction of trackers without asking; say how
-  many you removed and why.
 
 ## 5. Coordinate system, scale, lens
 
@@ -106,9 +141,86 @@ Read numbers, don't eyeball: **[verified attribute names]**
   on-screen: ask rather than guess. Constraints can be scripted via tracker
   attributes (e.g. `lockPos`, `axisLock`) **[manual, unverified]**.
 - Known lens: confirm `lensMode`/`fl` with the artist before trusting a solved
-  FOV. `fov`, `fl`, `lensMode` (1 = fixed) **[verified readable]**.
+  FOV. `fov`, `fl`, `lensMode` (0 known, 1 fixed/solve it, 2 zoom, 3 known with
+  estimate) **[verified]**.
+- A low `rmserr` does not prove the FOV. On a shot with little parallax the
+  solver can fit many FOVs about equally well (a sweep over 20/28/50/65° gave
+  2.3, 2.3, 7.4 and 1.9 hpix, with 50° stuck in a bad minimum). Treat a swept or
+  guessed FOV as provisional: tell the artist, and ask for the real focal
+  length or run a lens-grid calibration before final delivery.
 - Distortion deliverables exist as exporters (`Nuke Distortion Grid`,
   `Distortion Map (OpenEXR)`): ask whether comp needs undistort/redistort.
+
+### Troubleshooting a bad solve (`rmserr` > ~2, many unsolved trackers)
+
+Worked example **[verified]**: a 179-frame 2K linear ACES2065-1 EXR rooftop plate
+(very gentle camera move, far skyline, an actor walking through) auto-solved to
+`rmserr` 26 hpix, 43/120 trackers unsolved, FOV 12.8°. A Tripod re-solve was
+worse (24 hpix, 139.9° FOV, camera stuck at one point). Fix path that worked:
+
+1. Set the lens first (`lensMode` 0, plausible `fov`), then auto-solve:
+   2.3 hpix.
+2. If you do not know the lens, re-solve at a few FOVs (`set_attr fov` then
+   `run_action("Any/Go!")`, wait, read `rmserr`) and keep the best, noting that
+   it is a guess.
+3. `prune_trackers` in passes (3.0 → 2.0 → 1.5 hpix) with a re-solve between
+   each: 120 → 105 trackers, `rmserr` 0.55, median tracker 0.41 hpix.
+
+Do not conclude Tripod mode just because the camera barely moves: it produced
+nonsense here. Moving actors, sky and a far scene are the usual cause of
+trackers that will not solve; pruning them is the fix. If pruning keeps
+hitting the `max_fraction` cap, stop and ask the artist about masking or
+supervised tracking. Linear (scene-referred) EXR input tracked acceptably; if
+trackers are sparse in very dark or bright areas, mention exposure to the
+artist rather than guessing.
+
+### Undistorted image sequence (PNG, EXR, ...)
+
+Only when the lens distortion is **known or measured**. A solved shot with weak
+parallax can "find" a small distortion that is really noise: on the rooftop plate
+an 8-parameter fit moved `rmserr` only 0.407 -> 0.399 (C2 +0.07..0.09, FOV
+drifted 65 -> 67 deg). Do not undistort on a fit like that; get a lens grid
+calibration, checklines or the real lens data, and tell the artist.
+
+Workflow **[verified]** (SynthEyes 2026.2):
+
+1. **Save a new version first** (`save_scene`): the lens workflow rewrites the
+   image prep, tracker positions, FOV and back-plate width.
+2. Distortion values. Default lens model is "Std. Radial 4th-order"
+   (`lensType` 6); its parameters are **not** the classic `distortion`/`cubic`
+   attributes (they stay 0). Solve them: `set_attr lensMode 1` (FOV solved),
+   then in `run_python`: `c=hlev.Cameras()[0]`;
+   `for i in range(1,int(c.Call('LensNParam'))+1): c.Set('lensmode%d'%i, 1)`;
+   re-solve (`Any/Go!`, wait). Read with `c.Call('LensParam', i)` and
+   `c.Call('LensParamName', i)` (C2, U2, V2, C4, U4, V4, HCTR, VCTR).
+3. `run_action("Summary/Lens workflow")` opens "Advanced Lens Workflow".
+   `set_dialog_value` by id: 1001 Undistorted(1) = true, 1002 Redistorted(2) =
+   false, 1003 Undo earlier run = false, 1004 Clear related controls = false,
+   1005 Use input's bit depth = true; then `popup_click("OK")`. It transfers the
+   lens to the image prep, zooms to remove black edges, updates trackers, FOV
+   (66.8 -> 64.1 deg here) and back-plate width (24.89 -> 23.64 mm, focal length
+   unchanged). Do not run it twice (use "Undo earlier run" to redo).
+4. `save_image_sequence(first_frame="<dir>\shot_undist.1001.png")` writes the
+   processed frames: extension = format, the typed number = first frame (use the
+   plate's, e.g. 1001), refuses to overwrite a sequence unless `overwrite=true`,
+   waits, and returns `written`/`expected_frames`, and for PNG the size and bit
+   depth (16-bit RGB for the EXR plate, 2048x1080, 179 frames ~1.1 GB, ~55 s).
+5. **Colour warning for PNG.** SynthEyes writes the plate's values straight
+   to PNG with no OCIO/ACES transform and clips above 1.0: 23-37% of pixels
+   clipped on the linear ACES2065-1 rooftop plate, with a colour cast from the
+   untransformed gamut. Fine to check geometry or track; not a grade-accurate
+   or highlight-safe deliverable. For lossless output write `.exr` the same way
+   (Shot Setup process/store depth must be float/half) and do any display
+   conversion in comp. Say this to the artist.
+
+### Dialog fields in general
+
+`popup_info` lists controls with ids and enabled flags; `set_dialog_value(
+control=<id or label>, value=...)` sets edits, spinners (float), checkboxes
+(bool) and dropdowns (option text or number) and returns `now`, the value read
+back: check it. Buttons go through `popup_click`. Standard Windows file dialogs
+work too (click the "..." button by id, set the Edit with id 1001, click Save).
+`Summary/*` actions auto-switch SynthEyes to the Summary room.
 
 ## 6. Save, then export
 
@@ -165,7 +277,7 @@ close it.
 ## Tool cheat sheet
 
 `status` · `launch` · `scene_summary` · `list_objects` · `get_attr` ·
-`get_attr_frames` · `set_attr` · `list_actions` · `run_action` · `popup_info` ·
+`get_attr_frames` · `set_attr` · `prune_trackers` · `list_actions` · `run_action` · `popup_info` ·
 `popup_click` · `new_scene_and_shot` · `add_shot` · `open_scene` ·
 `save_scene` · `export` · `set_ui` · `run_python` · `disconnect` ·
 `close_syntheyes`. `run_python` has `hlev` (SyPy3 SyLevel), `undo(title)` and

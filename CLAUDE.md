@@ -19,7 +19,7 @@ Windows only (WMI launch, `ctypes.windll`, `tasklist`). Python 3.11, `mcp>=1.12,
 .\.venv\Scripts\python.exe server.py
 
 # tests — SynthEyes must NOT be running; they launch/close/kill real instances
-.\.venv\Scripts\python.exe tests\test_e2e.py          # 50+ checks over real MCP stdio
+.\.venv\Scripts\python.exe tests\test_e2e.py          # 80+ checks over real MCP stdio
 .\.venv\Scripts\python.exe tests\test_lifecycle.py    # survives server exit/kill, reattach
 $env:SYN_TEST_PLATE = "C:\path\to\copy\of\shot.0001.jpg"   # optional: real auto-track/solve/export
 ```
@@ -71,6 +71,23 @@ opening an image sequence makes SynthEyes write an `.ifl` beside the images.
 - `Popup()` also reports progress dialogs ("Computing Blips", has a Stop
   button): poll, don't click Stop.
 - Button names in dialogs include `&` accelerators; `popup_click` normalizes.
+- SynthEyes' own dialogs use custom window classes, not Win32 ones: `Butt`
+  (button), `Chekr` (checkbox), `Spinner` (name = its current value!), `REdit`
+  (edit, wraps an inner `Edit`), `Boxer` (dropdown), `Textr` (label). Many have
+  no name or share one: address them by id (`popup_info` lists ids).
+  `set_dialog_value` handles each class; plain Win32 `Edit` in file dialogs is
+  set with `SetName`.
+- `SyObj` methods that look like attributes need `obj.Call("Name", args...)`
+  (`c.Call("LensParam", 1)`): plain `c.LensParam` is an attribute read -> null.
+- `Summary/...` actions are panel buttons that only exist in the Summary room;
+  clicked elsewhere they silently do nothing. `run_action` and
+  `save_image_sequence` switch rooms for you (and say so).
+- Script dialogs and Windows file dialogs appear/close ~0.2-1 s after the click:
+  `popup_click` waits for the expected change; don't read the popup right after
+  a raw click.
+- Advanced lens models (`lensType` 6 = "Std. Radial 4th-order" default) keep
+  parameters behind `LensParam(i)`/`lensmodeN`; the classic `distortion`/`cubic`
+  attributes stay 0.
 - Exporter names (`export_type`) are the titles in the first line of each
   script under `<SynthEyes>\scripts`, e.g. `Nuke (Current)`, `Blender (Python)`,
   `Alembic 1.5+`, `Filmbox FBX`, `Maya ASCII Updated`, `Plain Camera Path`.

@@ -256,45 +256,67 @@ the Lens Workflow script first"), so a distorted shot goes through the
 5. Undistorted shot (no distortion solved): skip the workflow; every export
    above uses the plate as is; PNGs are still delivered.
 
-### Layout cones (markers for the Blender layout) **[verified]**
+### Layout hand-off: ONE Alembic with the camera + 12 cones **[verified]**
 
-On the FINAL scene (after any lens workflow, before export):
-`add_layout_cones()` puts one cone mesh per solved camera tracker, named
-`cone_<tracker>`. The mesh pivot (the cone's tip) sits exactly on the solved
-point, and the cone opens up along the scene's up axis (Z-up by default), so
-ground contacts and heights read clearly in layout.
-- **Size:** automatic, 2.5% of the median camera-to-point distance; it was
-  1.15 units tall on the rooftop. Set `size` for a fixed height.
-- **Filtering:** `max_error_hpix` drops weak points; `trackers=[...]` picks
-  points by name. `replace=true` (the default) swaps out an earlier set by
-  deleting every mesh named `cone_*`. The result lists `removed_names`; check
-  it if the artist made their own `cone_` meshes.
-- **Undo:** the whole add is one undo step.
-- **Not supported:** trackers on moving objects are refused for now.
+This is the camera deliverable for the Blender layout. On the FINAL scene
+(the two-pass scene for a distorted shot), run:
 
-Save, then export. Verified on the rooftop two-pass scene (62 cones added in
-0.8 s), each format imported into headless Blender:
-- **`Blender (Python)`:** each cone tip, seen through the exported camera,
-  lands on its SynthEyes 2D track: 132 samples over 3 frames, mean 0.19 px,
-  max 0.76 px at 3072x1620. Every cone's mesh has the right shape in world
-  space (tip lowest, height and radius as reported).
-- **`Alembic 1.5+`:** cone positions are identical to the .py import.
-- **`Filmbox FBX`:** cone positions match after a uniform **x0.0254** scale,
-  because SynthEyes writes the FBX in inches. Its camera also imports into
-  Blender with a WRONG focal length (34.89 mm on a 37.338 mm sensor, about 56
-  deg instead of 89.3 deg). **Don't use FBX for the Blender camera**; use the
-  .py or Alembic export.
-- **Up axis:** a Z-up scene (axisMode 0) and a Y-up scene (axisMode 1) give
-  identical results. Axis mode 2 (Y-up-left) is untested.
+`export_layout_alembic(export_file="<shot>/track/v001/<shot>_layout_v001.abc")`
 
-Re-run the check with `tests/blender_check_cones.py <export.py> <uv.json>
-1001 [cones.abc cones.fbx]`. It runs in headless Blender, never in the
-artist's open session.
+No input is needed. If the scene has no cones yet, it adds 12 by itself (see
+"How the 12 are chosen" below). The Alembic holds only the camera, the cones
+and one empty group node: tracker locators, the projection screen, chisels and
+any other mesh are left out. Trackers are hidden only while the export runs;
+`restored: true` confirms they are exportable again. The export uses Match
+frames (plate numbers, e.g. 1001-1179), Y-up (Blender converts on import) and
+the active shot only. Then **save_scene**, because the cones are now part of
+the scene. It refuses to replace an existing file unless `overwrite=true`.
 
-The Alembic exporter also has its own "Create trackers chisels" option, which
-puts small inverted pyramids at every tracker in Alembic only. The cones are
-preferred because they are named per tracker, show up in SynthEyes for QC, and
-go out with every exporter.
+- **Frame rate:** Alembic stores time in seconds. The Blender scene MUST use
+  the shot's rate, which the result gives as `fps` (rooftop: 23.976 = fps 24,
+  fps_base 1.001). At the default 24 fps the camera drifts off the plate:
+  errors reached 3.7 px by mid-shot. Put this in the hand-off note.
+- **Resolution:** Alembic carries no render resolution. Set it from the shot,
+  e.g. 3072x1620 for the rooftop overscan.
+- **Bad solve:** `warning` appears when the chosen points still have a median
+  error over 1 hpix. That is not layout quality: fix the solve or tell the
+  artist.
+- **Verified** on the rooftop two-pass scene, with the Alembic imported into
+  headless Blender at 23.976 fps and 3072x1620. Every cone tip projects onto its
+  SynthEyes 2D track: 48 samples over 5 frames, mean 0.13 px, max 0.34 px.
+  Cone shapes were checked in world space.
+
+#### How the 12 are chosen (`add_layout_cones(count=12)`, also usable alone)
+
+1. Pool: solved camera trackers tracked for at least 25% of the shot, with
+   error in the better half, and no far outliers beyond 3x the median camera
+   distance (sky and far background don't help layout). The pool relaxes if
+   it is too small.
+2. Quality per point, from its error rank and its lifetime.
+3. Spread: farthest-point sampling in 3D. It starts at the best point, then
+   keeps taking the point farthest from those already chosen, weighted by
+   quality. The dozen cover the set instead of clustering.
+
+`picked` lists each choice with errorHpix, % tracked and camera distance. On
+the rooftop it chose 12 of 62: all errorHpix 0.13-0.22, mostly tracked
+94-100%, 25-110 units from the camera. Other options: `count=0` = every solved
+tracker, `trackers=[...]` = exact names, `max_error_hpix` = hard limit, `size`
+= fixed height (auto is 2.5% of the median camera distance). `replace=true`
+removes earlier `cone_*` meshes and lists them in `removed_names`. Each add is
+one undo step. The tip sits on the point and the cone opens up the scene's up
+axis. Moving-object trackers are refused for now.
+
+Other formats, checked in headless Blender:
+- **`Blender (Python)`:** cones match: 0.19 px mean over 132 samples, and the
+  exported scene is set to the shot fps.
+- **`Filmbox FBX`:** cone positions are right after a x0.0254 scale (inches),
+  but **the camera imports with the wrong focal length** (about 56 deg instead
+  of 89.3 deg). Don't use FBX for the camera.
+- **Up axis:** Z-up and Y-up scenes are identical. Axis mode 2 is untested.
+
+Re-check any export with `tests/blender_check_cones.py <file.py|file.abc>
+<uv.json> 1001 [--res WxH --fps 24/1.001] [other.abc other.fbx]`. It runs
+in headless Blender, never in the artist's open session.
 
 ### Dialog fields in general
 
@@ -380,7 +402,7 @@ close it.
 ## Tool cheat sheet
 
 `status` · `launch` · `scene_summary` · `list_objects` · `get_attr` ·
-`get_attr_frames` · `set_attr` · `prune_trackers` · `list_actions` · `run_action` · `popup_info` ·
+`get_attr_frames` · `set_attr` · `prune_trackers` · `add_layout_cones` · `export_layout_alembic` · `list_actions` · `run_action` · `popup_info` ·
 `popup_click` · `new_scene_and_shot` · `add_shot` · `open_scene` ·
 `save_scene` · `export` · `set_ui` · `run_python` · `disconnect` ·
 `close_syntheyes`. `run_python` has `hlev` (SyPy3 SyLevel), `undo(title)` and

@@ -64,7 +64,7 @@ async def main():
                       "popup_info", "popup_click", "run_python", "new_scene_and_shot",
                       "open_scene", "export", "disconnect", "close_syntheyes", "set_ui",
                       "save_scene", "prune_trackers", "set_dialog_value",
-                      "save_image_sequence", "add_layout_cones"]:
+                      "save_image_sequence", "add_layout_cones", "export_layout_alembic"]:
                 check(f"tool registered: {t}", t in tools)
 
             err, st = await call(s, "status")
@@ -301,6 +301,13 @@ async def main():
             check("cones: segments out of range is an error", err and "segments" in str(v), v)
             err, v = await call(s, "add_layout_cones", trackers=["NoSuchTracker"])
             check("cones: unknown tracker name is an error", err and "NoSuchTracker" in str(v), v)
+            err, v = await call(s, "export_layout_alembic", export_file=os.path.join(tempfile.gettempdir(), "x.fbx"))
+            check("layout alembic: must be .abc", err and ".abc" in str(v), v)
+            err, v = await call(s, "export_layout_alembic",
+                                export_file=os.path.join(tempfile.gettempdir(), "syn_mcp_e2e_layout0.abc"))
+            check("layout alembic: no solved trackers is an error (nothing written)",
+                  err and "no solved trackers" in str(v)
+                  and not os.path.exists(os.path.join(tempfile.gettempdir(), "syn_mcp_e2e_layout0.abc")), v)
 
             # optional: real auto-track + solve on user-provided footage
             real = os.environ.get("SYN_TEST_PLATE")
@@ -352,13 +359,13 @@ async def main():
                       and fr["values"][0]["_type"] == "XFM", fr)
                 # layout cones on the real solve
                 n_solved = sum(1 for it in tl2["items"] if it["isSolved"] == 1.0)
-                err, v = await call(s, "add_layout_cones")
+                err, v = await call(s, "add_layout_cones", count=0)
                 check("cones: one per solved tracker, auto size > 0",
                       not err and v["added"] == n_solved and v["height"] > 0 and v["removed_old"] == 0, (v, n_solved))
                 errs = sorted(it["errorHpix"] for it in tl2["items"] if it["isSolved"] == 1.0)
                 thr = errs[len(errs) // 2]                      # median of this solve
                 keep = sum(1 for e in errs if e <= thr)
-                err, v2 = await call(s, "add_layout_cones", max_error_hpix=thr)
+                err, v2 = await call(s, "add_layout_cones", max_error_hpix=thr, count=0)
                 check("cones: replace removes the earlier set and filters by error",
                       not err and v2["removed_old"] == n_solved and v2["added"] == keep, (v2, keep, thr))
                 if err:
@@ -388,6 +395,32 @@ async def main():
                 check("cones go out with the Alembic export",
                       not err and v.get("written") and open(abc, "rb").read().count(b"cone_") >= len(cones), v)
                 os.remove(abc)
+                # the layout hand-off: no cones in the scene -> it picks 12 itself
+                await call(s, "run_python", undo_title="e2e drop cones",
+                           code="[hlev.Delete(m) for m in list(hlev.Meshes()) if m.Get('nm').startswith('cone_')]")
+                lay = os.path.join(tempfile.gettempdir(), "syn_mcp_e2e_layout.abc")
+                if os.path.exists(lay):
+                    os.remove(lay)
+                err, v = await call(s, "export_layout_alembic", export_file=lay)
+                check("layout alembic: auto-adds 12 cones and writes the file",
+                      not err and v.get("written") is True and len(v["cones"]) == 12
+                      and v["cones_added"]["added"] == 12 and len(v["cones_added"]["picked"]) == 12, v)
+                check("layout alembic: picked cones are the better-solved half",
+                      not err and max(p["errorHpix"] for p in v["cones_added"]["picked"]) <= thr + 1e-3,
+                      (v if err else v.get("cones_added"), thr))
+                if not err:
+                    med_pick = sorted(p["errorHpix"] for p in v["cones_added"]["picked"])[6]
+                    check("layout alembic: warns exactly when the picked points are poor (> 1 hpix)",
+                          ("warning" in v) == (med_pick > 1.0), (med_pick, v.get("warning")))
+                check("layout alembic: tracker export flags restored, fps reported",
+                      not err and v["restored"] is True and v["hidden_during_export"]["trackers"] == tl2["total"]
+                      and isinstance(v.get("fps"), float), v)
+                data = open(lay, "rb").read() if os.path.exists(lay) else b""
+                check("layout alembic: no projection screen or chisels in the file",
+                      b"Screen" not in data and b"hisel" not in data)
+                err, v = await call(s, "export_layout_alembic", export_file=lay)
+                check("layout alembic: refuses to overwrite without overwrite=true", err and "overwrite" in str(v), v)
+                os.remove(lay)
                 # exports: exporter names are the File>Export titles
                 for typ, fn in [("Plain Camera Path", "cam.txt"), ("Nuke (Current)", "shot.nk")]:
                     ep = os.path.join(tempfile.gettempdir(), "syn_mcp_e2e_" + fn)

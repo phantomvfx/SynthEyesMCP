@@ -56,7 +56,7 @@ After a SynthEyes upgrade, re-copy SyPy3 (same `Copy-Item` as above) and update 
 | Scene | `scene_summary`, `list_objects`, `new_scene_and_shot`, `add_shot`, `open_scene`, `save_scene` |
 | Data | `get_attr`, `get_attr_frames`, `set_attr` (undoable) |
 | Solve cleanup | `prune_trackers` (delete trackers over an `errorHpix` threshold; dry-run by default, capped, one undo step) |
-| Layout | `add_layout_cones` (a named cone mesh on every solved tracker, tip on the point, auto-sized; exported with Blender/Alembic/FBX) |
+| Layout | `export_layout_alembic` (the hand-off: one Alembic with only the camera + layout cones; picks 12 cones itself if none exist), `add_layout_cones` (automatic choice of well-solved, spread-out trackers, or by name/all; tip on the point, auto-sized) |
 | Actions & dialogs | `list_actions`, `run_action`, `popup_info`, `popup_click`, `set_dialog_value` (text, numbers, checkboxes, dropdowns, file-dialog names), `set_ui` |
 | Output | `export` (waits for the file), `save_scene`, `save_image_sequence` (undistorted/processed frames as PNG/EXR/JPG/...; waits, verifies count) |
 | Escape hatch | `run_python` (live `hlev`, persistent namespace, optional undo block) |
@@ -128,6 +128,7 @@ SynthEyes must not be running; the suites launch real instances and kill them.
 
 ```powershell
 .\.venv\Scripts\python.exe tests\test_sync.py      # offline, no SynthEyes needed
+.\.venv\Scripts\python.exe tests\test_pick.py      # offline: automatic cone choice
 .\.venv\Scripts\python.exe tests\test_e2e.py
 .\.venv\Scripts\python.exe tests\test_lifecycle.py
 

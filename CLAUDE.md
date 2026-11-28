@@ -82,6 +82,13 @@ opening an image sequence makes SynthEyes write an `.ifl` beside the images.
 - After SynthEyes dies, `bridge.lost` is set and `call()` refuses to
   auto-launch until the `launch` tool clears it. Before this, the next call
   started an empty SynthEyes and exports "succeeded" on nothing.
+- `hlev.Undo()` does NOT revert `isExported` changes (tracker/mesh export
+  flags); set them back explicitly (`export_layout_alembic` does).
+- Exporter dialogs change with the scene: without a lens workflow the
+  "Remove Lens Workflow:" dropdown is replaced by the text "Camera has no lens
+  distortion". Pass such labels in `_export_with_options(optional=...)`.
+- Alembic time is in seconds: a Blender scene must run at the shot's rate
+  (23.976 = fps 24 / fps_base 1.001) or the camera drifts by mid-shot.
 - `Popup()` also reports progress dialogs ("Computing Blips", has a Stop
   button): poll, don't click Stop.
 - Button names in dialogs include `&` accelerators; `popup_click` normalizes.

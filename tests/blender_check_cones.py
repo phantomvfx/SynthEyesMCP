@@ -13,21 +13,47 @@ import sys
 import bpy
 from bpy_extras.object_utils import world_to_camera_view
 
+import os  # noqa: E402
+
 argv = sys.argv[sys.argv.index("--") + 1:]
-export_py, uv_json = argv[0], argv[1]
+res_arg = None
+if "--res" in argv:                      # needed when the primary file is .abc
+    i = argv.index("--res")
+    res_arg = [int(x) for x in argv[i + 1].lower().split("x")]
+    del argv[i:i + 2]
+fps_arg = None
+if "--fps" in argv:                      # e.g. 23.976 -> "24/1.001"
+    i = argv.index("--fps")
+    num, _, base = argv[i + 1].partition("/")
+    fps_arg = (int(num), float(base or 1.0))
+    del argv[i:i + 2]
+export_py, uv_json = os.path.abspath(argv[0]), argv[1]
 first = int(argv[2]) if len(argv) > 2 else 1001
 
-exec(compile(open(export_py, encoding="utf-8").read(), export_py, "exec"), {"__name__": "__main__"})
+if export_py.lower().endswith(".abc"):
+    bpy.ops.wm.read_homefile(use_empty=True)
+    bpy.ops.wm.alembic_import(filepath=export_py, as_background_job=False)
+    sc = bpy.context.scene
+    cams = [o for o in bpy.data.objects if o.type == "CAMERA"]
+    sc.camera = cams[0]
+    if res_arg:
+        sc.render.resolution_x, sc.render.resolution_y = res_arg
+    sc.render.resolution_percentage = 100
+    if fps_arg:                          # Alembic time is seconds: match the shot rate
+        sc.render.fps, sc.render.fps_base = fps_arg
+    print("RESULT abc contents:", sorted((o.type, o.name) for o in bpy.data.objects))
+else:
+    exec(compile(open(export_py, encoding="utf-8").read(), export_py, "exec"), {"__name__": "__main__"})
 sc = bpy.context.scene
 cam = sc.camera
 W, H = sc.render.resolution_x, sc.render.resolution_y
 data = json.load(open(uv_json))
 cones = {o.name[len("cone_"):]: o for o in bpy.data.objects if o.name.startswith("cone_")}
-errs, n_missing = [], 0
+errs = []
+n_missing = sum(1 for n in cones if n not in data)      # a cone with no tracker = wrong
 for name, d in data.items():
     ob = cones.get(name)
     if ob is None:
-        n_missing += 1
         continue
     for f, (u, v) in d["uv"].items():
         sc.frame_set(first + int(f))
@@ -65,7 +91,6 @@ print(f"RESULT shape: height={min(heights):.4f}..{max(heights):.4f} radius={min(
 # Same cones from Alembic / FBX (optional extra args): compare world pivots.
 locs = {n: o.matrix_world.translation.copy() for n, o in cones.items()}
 fmt_ok = True
-import os  # noqa: E402
 for path in [os.path.abspath(p) for p in argv[3:]]:
     bpy.ops.wm.read_homefile(use_empty=True)
     if path.lower().endswith(".abc"):

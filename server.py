@@ -150,6 +150,27 @@ def _dialogs() -> list:
         return []
 
 
+def _crash_dialog() -> Optional[str]:
+    """Title of a SynthEyes crash warning ("SynthEyes Imminent Crash"), if shown."""
+    for d in _dialogs():
+        if "crash" in d["title"].lower():
+            return d["title"]
+    return None
+
+
+def _refuse_if_crashing() -> None:
+    """Scene-changing tools call this first. After a crash warning the scene in
+    memory may be corrupt: saving it would overwrite good work with bad, and
+    exports from it cannot be trusted."""
+    t = _crash_dialog()
+    if t:
+        raise BridgeError(
+            f"SynthEyes is showing {t!r}: the scene in memory may be corrupt. "
+            "Refusing to save, export or change the scene. Tell the artist; let "
+            "them read the dialog and decide (usually: note what was being done, "
+            "close SynthEyes without saving, reopen the last good .sni).")
+
+
 def _popup(h) -> dict:
     try:
         w = h.Popup()
@@ -172,11 +193,14 @@ def _popup(h) -> dict:
     if len(dl) > 1 or (dl and not res["open"]) or (res["open"] and not res["enabled"]):
         res["dialogs"] = [{"title": d["title"], "enabled": d["enabled"]} for d in dl]
         active = [d for d in dl if d["enabled"] and d["title"] != res.get("title")]
-        if active and (not res["open"] or not res["enabled"]):
+        if active and res["open"] and not res["enabled"]:
             res["blocked_by"] = active[0]["title"]
             res["hint"] = ("another dialog is on top waiting for an answer; "
                            "answer it with popup_click(control, "
                            f"dialog={active[0]['title']!r})")
+        elif active and not res["open"]:
+            res["note"] = ("a dialog is opening/closing and SyPy does not see it "
+                           "yet; poll popup_info again in a moment")
     return res
 
 
@@ -217,6 +241,11 @@ def status() -> dict:
             "status_text": _status_text(h),
             "popup": _popup(h),
         }
+        crash = _crash_dialog()
+        if crash:
+            d["crash_warning"] = crash
+            d["hint"] = ("scene may be corrupt; save/export tools refuse until "
+                         "the artist has dealt with it")
         return d
 
     info.update(bridge.call(q, auto_launch=False))
@@ -485,6 +514,8 @@ def run_action(name: str, wait: bool = False) -> dict:
     away (AndContinue) so dialogs cannot hang the call; check `popup` in the
     result. wait=True blocks until SynthEyes finishes, including any dialog,
     and can hang if a dialog needs a human."""
+    _refuse_if_crashing()
+
     def q(h):
         idno = h.ActionID(name)
         if idno <= 0:
@@ -675,31 +706,36 @@ def set_dialog_value(control: Union[str, int], value: Any, index: int = 0) -> di
         if index >= len(hits):
             raise BridgeError(f"index {index} out of range: {len(hits)} match(es)")
         c = hits[index]
-        cls = c.Class()
-        title = p.Name()
-        if cls == "Chekr":
-            c.SetChecked(1 if value else 0)
-            time.sleep(0.2)
-        elif cls == "Spinner":
-            c.SetSpnValue(float(value))
-        elif cls == "REdit":
-            c.SetEditValue(str(value))
-        elif cls == "Edit":                      # plain Win32 edit (file dialogs)
-            c.SetName(str(value))
-        elif cls in ("Boxer", "ComboBox", "ListBox"):
-            if isinstance(value, int) and not isinstance(value, bool):
-                c.SetOptionNo(value)
-            elif not c.SetOption(str(value)):
-                n = int(float(c.OptionCount()))
-                raise BridgeError(f"no option {value!r}; options: "
-                                  f"{[c.OptionText(i) for i in range(n)]}")
-        else:
-            raise BridgeError(f"cannot set a {cls!r} control")
-        time.sleep(0.15)
+        now = _set_control(c, value)
         pop = _popup(h)
-        return {"control": _describe(c), "set": value, "now": _read_control(c),
+        return {"control": _describe(c), "set": value, "now": now,
                 "popup": {"open": pop.get("open"), "title": pop.get("title")}}
     return bridge.call(q)
+
+
+def _set_control(c, value: Any) -> Any:
+    """Set one dialog control by class; returns the value read back."""
+    cls = c.Class()
+    if cls == "Chekr":
+        c.SetChecked(1 if value else 0)
+        time.sleep(0.2)
+    elif cls == "Spinner":
+        c.SetSpnValue(float(value))
+    elif cls == "REdit":
+        c.SetEditValue(str(value))
+    elif cls == "Edit":                      # plain Win32 edit (file dialogs)
+        c.SetName(str(value))
+    elif cls in ("Boxer", "ComboBox", "ListBox"):
+        if isinstance(value, int) and not isinstance(value, bool):
+            c.SetOptionNo(value)
+        elif not c.SetOption(str(value)):
+            n = int(float(c.OptionCount()))
+            raise BridgeError(f"no option {value!r}; options: "
+                              f"{[c.OptionText(i) for i in range(n)]}")
+    else:
+        raise BridgeError(f"cannot set a {cls!r} control")
+    time.sleep(0.15)
+    return _read_control(c)
 
 
 SEQ_DIALOG = "Save Processed Image Sequence"
@@ -762,6 +798,7 @@ def save_image_sequence(first_frame: str, rgb: bool = True, alpha: bool = False,
     was written (count, expected, first/last file, PNG size/bit depth).
     wait=False returns right after Start; poll `status`."""
     import re
+    _refuse_if_crashing()
     path = os.path.abspath(first_frame)
     ext = os.path.splitext(path)[1].lower()
     if ext not in IMAGE_EXTS:
@@ -908,9 +945,19 @@ def save_image_sequence(first_frame: str, rgb: bool = True, alpha: bool = False,
 def open_scene(path: str) -> dict:
     """Open an existing .sni scene (full path). Unsaved changes in the current
     scene are NOT saved; check status().unsaved_changes first."""
+    _refuse_if_crashing()
+    if not os.path.isfile(path):
+        raise BridgeError(f"no such file: {path}")
+
     def q(h):
         ok = h.OpenSNI(path)
-        return {"opened": bool(ok), "scene_file": h.SNIFileName()}
+        cur = h.SNIFileName()
+        same = bool(cur) and os.path.normcase(os.path.abspath(cur)) == \
+            os.path.normcase(os.path.abspath(path))
+        out = {"opened": bool(ok) and same, "scene_file": cur}
+        if ok and not same:
+            out["warning"] = "SynthEyes reports success but a different scene is loaded"
+        return out
     return bridge.call(q)
 
 
@@ -921,6 +968,8 @@ def save_scene(path: str = "", overwrite: bool = False) -> dict:
     path: full path to save to (becomes the scene's file name). Empty = save to
     the scene's current file name. An existing file other than the scene's own
     current file is only replaced when overwrite=True."""
+    _refuse_if_crashing()
+
     def q(h):
         cur = h.SNIFileName()
         target = path or cur
@@ -954,6 +1003,8 @@ def save_scene(path: str = "", overwrite: bool = False) -> dict:
 def new_scene_and_shot(path: str, aspect: float = 0.0) -> dict:
     """Discard the current scene and start a new one with this shot (movie,
     .ifl, or first image of a sequence; full path). aspect=0 means automatic."""
+    _refuse_if_crashing()
+
     def q(h):
         shot = h.NewSceneAndShot(path, aspect)
         return {"shot": to_json(shot), "frames": [h.AnimStart(), h.AnimEnd()]}
@@ -963,21 +1014,174 @@ def new_scene_and_shot(path: str, aspect: float = 0.0) -> dict:
 @mcp.tool()
 def add_shot(path: str, aspect: float = 0.0) -> dict:
     """Add another shot to the current scene (full path)."""
+    _refuse_if_crashing()
+
     def q(h):
         return {"shot": to_json(h.AddShot(path, aspect))}
     return bridge.call(q)
 
 
 @mcp.tool()
-def export(export_type: str, export_file: str) -> dict:
+def _export_menu_id(h, export_type: str) -> int:
+    """Menu id of File > Export > ... > <export_type> (searched recursively)."""
+    h.InitMenu()
+
+    def walk(m, depth):
+        for i in range(int(m.Count())):
+            if m.NameByPos(i) == export_type and not m.HasSubMenu(i):
+                return int(m.IDByPos(i))
+            if m.HasSubMenu(i) and depth < 3:
+                r = walk(m.SubMenuByPos(i), depth + 1)
+                if r:
+                    return r
+        return 0
+
+    exp = h.TopMenu("File").SubMenuByName("Export")
+    mid = walk(exp, 0)
+    if not mid:
+        raise BridgeError(f"no exporter {export_type!r} in File > Export")
+    return mid
+
+
+# Options that would pop windows/apps or touch the clipboard: off unless asked.
+_EXPORT_QUIET = {"Open the exported file": False, "Message at end": False,
+                 "Export to clipboard?": False}
+
+
+def _export_with_options(h, export_type: str, export_file: str, options: dict) -> dict:
+    """SynthEyes deletes an existing target file when an export is cancelled
+    after its file dialog, so keep a copy and put it back if nothing new lands."""
+    import shutil
+    import tempfile
+    backup = None
+    if os.path.isfile(export_file):
+        fd, backup = tempfile.mkstemp(prefix="synmcp_", suffix="_" + os.path.basename(export_file))
+        os.close(fd)
+        shutil.copy2(export_file, backup)
+    try:
+        res = _export_with_options_inner(h, export_type, export_file, options)
+    except BaseException:
+        if backup:                                     # we cancelled: previous file back
+            time.sleep(1.0)                            # let SynthEyes finish its abort
+            shutil.move(backup, export_file)
+        raise
+    if backup:
+        if res.get("written") is not True and not os.path.exists(export_file):
+            shutil.move(backup, export_file)           # aborted by SynthEyes
+            res["restored_previous_file"] = True
+        else:                                          # (a slow export may still be writing)
+            with contextlib.suppress(OSError):
+                os.remove(backup)
+    return res
+
+
+def _export_with_options_inner(h, export_type: str, export_file: str, options: dict) -> dict:
+    if h.Popup().IsValid():
+        raise BridgeError(f"a dialog is open ({h.Popup().Name()!r}); resolve it first")
+    mid = _export_menu_id(h, export_type)
+    before = os.path.getmtime(export_file) if os.path.exists(export_file) else None
+    h.ConfigureExport(export_type, export_file)
+    h.PerformActionByIDAndContinue(mid)
+    pop = _settle(h, None, "opens")
+    if not pop.get("open"):
+        raise BridgeError(f"exporter dialog did not appear: {pop}")
+    # 1) file name dialog (standard Windows one)
+    p = h.Popup()
+    edits = [c for c in p.BreadthFirst()[1:] if c.Class() == "Edit" and c.ID() == 1001]
+    if edits:
+        edits[0].SetName(export_file)
+        time.sleep(0.15)
+        p.ByID(1).ClickAndContinue()
+        title = pop.get("title")
+        for _ in range(4):
+            pop = _settle(h, title, "closes")
+            confirm = [d for d in _dialogs() if d["enabled"]
+                       and d["title"].lower().startswith("confirm save")]
+            if confirm:                                # "already exists. Replace it?"
+                win32dlg.taskdialog_yes(confirm[0]["hwnd"])
+                time.sleep(0.4)
+                pop = _settle(h, None, "opens")
+                continue
+            if not pop.get("open"):
+                pop = _settle(h, None, "opens")      # settings dialog comes next
+            yes = [c for c in pop.get("children", []) if _norm(c["name"]) == "yes"
+                   and c["class"] in BUTTON_CLASSES]
+            if yes:                                    # "replace existing file?"
+                h.Popup().ByID(yes[0]["id"]).ClickAndContinue()
+                title = pop.get("title")
+                continue
+            break
+    # 2) settings dialog
+    applied = {}
+    if pop.get("open"):
+        p = h.Popup()
+        wanted = {**{k: v for k, v in _EXPORT_QUIET.items()}, **(options or {})}
+        for label, val in wanted.items():
+            hits = _find_controls(p, label, SETTABLE_CLASSES)
+            if not hits:
+                if label in (options or {}):
+                    avail = [c.Name() for c in p.BreadthFirst()[1:] if c.Class() == "Textr" and c.Name()]
+                    p.ByID(2).ClickAndContinue()       # Cancel: nothing half-done
+                    _settle(h, pop.get("title"), "closes")
+                    raise BridgeError(f"no option {label!r} in {pop.get('title')!r}; "
+                                      f"labels: {avail}")
+                continue
+            try:
+                now = _set_control(hits[0], val)
+            except Exception as e:
+                p.ByID(2).ClickAndContinue()           # Cancel: never leave it open
+                _settle(h, pop.get("title"), "closes")
+                raise BridgeError(f"option {label!r}: {_err(e)}; export cancelled") from e
+            ok = (now == val) if isinstance(val, bool) else str(now).strip() == str(val).strip()
+            if not ok and not isinstance(val, bool):
+                with contextlib.suppress(ValueError):
+                    ok = abs(float(now) - float(val)) < 1e-9
+            if not ok:
+                p.ByID(2).ClickAndContinue()
+                _settle(h, pop.get("title"), "closes")
+                raise BridgeError(f"option {label!r}: set {val!r}, reads {now!r}; export cancelled")
+            applied[label] = now
+        p.ByID(1).ClickAndContinue()                   # OK
+    # 3) wait for the file
+    last = -1
+    for _ in range(240):                               # up to ~60 s
+        time.sleep(0.25)
+        if os.path.exists(export_file) and os.path.getmtime(export_file) != before:
+            size = os.path.getsize(export_file)
+            if size == last and size > 0 and not h.Popup().IsValid():
+                return {"written": True, "path": export_file, "bytes": size,
+                        "export_type": export_type, "options": applied,
+                        "files_in_folder": sorted(os.listdir(os.path.dirname(export_file)))}
+            last = size
+    return {"written": False, "export_type": export_type, "options": applied,
+            "popup": _popup(h)}
+
+
+@mcp.tool()
+def export(export_type: str, export_file: str, options: Optional[dict] = None) -> dict:
     """Run an exporter and wait for the file to be written.
 
     export_type: the exporter's name exactly as in File > Export, which is the
     title on the first line of its script in the SynthEyes `scripts` folder
     (e.g. "Nuke (Current)", "Blender (Python)", "Alembic 1.5+", "Filmbox FBX",
     "Maya ASCII Updated", "Plain Camera Path"). export_file: full output path.
-    Some exporters show an options dialog: if `written` is false, check
-    `popup`, answer it with popup_click, then call export again."""
+
+    options=None: quick path (File > Export Again) using the exporter's last
+    settings, no dialog. options={...}: runs the exporter from its menu entry,
+    fills its settings dialog by LABEL (the text next to each control, e.g.
+    {"Timeline setup": "Match frames", "Use LensDistort node": true}), verifies
+    each value reads back, then exports. Pass {} to export through the dialog
+    with its current values. "Open the exported file", "Message at end" and
+    "Export to clipboard?" are forced off unless you set them. An unknown label
+    cancels the export and lists the labels. Without options, if `written` is
+    false, check `popup`."""
+    _refuse_if_crashing()
+    if options is not None:
+        if not os.path.isdir(os.path.dirname(os.path.abspath(export_file))):
+            raise BridgeError("destination folder does not exist")
+        return bridge.call(lambda h: _export_with_options(
+            h, export_type, os.path.abspath(export_file), options))
+
     def q(h):
         if not os.path.isdir(os.path.dirname(os.path.abspath(export_file))):
             raise BridgeError("destination folder does not exist")

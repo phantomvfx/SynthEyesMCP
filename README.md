@@ -109,8 +109,16 @@ Copy-Item .\.claude\skills\syntheyes-vfx\SKILL.md "$HOME\.claude\skills\syntheye
   refuses to overwrite a different existing file without `overwrite=true`; scene
   edits go through undo blocks (Ctrl+Z works); the server never quits SynthEyes
   when it exits, it only drops its socket.
-* **Bug fix:** SyPy3's `SyPyCore.Send()` mishandles partial socket writes;
-  `bridge.py` replaces it with `sendall`.
+* **Bug fixes in SyPy3** (patched at import in `bridge.py`):
+  `SyPyCore.Send()` mishandles partial socket writes (replaced with `sendall`).
+  `SyPyCore.Sync()` decodes each 4 KB `recv()` chunk on its own, so a
+  multi-byte character split between chunks raises mid-reply and leaves the
+  rest in the socket, after which every call reads the previous call's answer;
+  replies are now read whole, decoded once, and a failed read closes the socket
+  so the next call reconnects cleanly. A new connection must answer a version
+  query before it is used.
+* **Crash guard:** while SynthEyes shows its "Imminent Crash" dialog, `status`
+  reports `crash_warning` and save/export/scene-changing tools refuse.
 * Windows only (WMI launch, `ctypes.windll`).
 
 ## Tests
@@ -118,6 +126,7 @@ Copy-Item .\.claude\skills\syntheyes-vfx\SKILL.md "$HOME\.claude\skills\syntheye
 SynthEyes must not be running; the suites launch real instances and kill them.
 
 ```powershell
+.\.venv\Scripts\python.exe tests\test_sync.py      # offline, no SynthEyes needed
 .\.venv\Scripts\python.exe tests\test_e2e.py
 .\.venv\Scripts\python.exe tests\test_lifecycle.py
 
@@ -138,7 +147,8 @@ killed and that the next server reattaches to the same instance and scene.
 | Path | Purpose |
 |---|---|
 | `server.py` | MCP tools (stdio) and the client-facing `INSTRUCTIONS` |
-| `bridge.py` | Connection lifecycle, lock, stdout guard, undo, serialization, session file, `Send()` fix |
+| `bridge.py` | Connection lifecycle, lock, stdout guard, undo, serialization, session file, SyPy3 `Send()`/`Sync()` fixes |
+| `win32dlg.py` | Win32 view of SynthEyes' dialogs (stacked dialogs, TaskDialog "Confirm Save As") |
 | `.claude/skills/syntheyes-vfx/SKILL.md` | Claude Code skill for VFX production use |
 | `CLAUDE.md`, `AGENTS.md` | Contributor/agent guidance for working on this repo |
 | `tests/` | `test_e2e.py`, `test_lifecycle.py`, footage generator, exploration scripts |

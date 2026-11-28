@@ -81,6 +81,82 @@ sypy.SyPyCore.Send = _send_fixed
 
 
 # --------------------------------------------------------------------------
+# Fix for a second SyPy3 bug: SyPyCore.Sync() decodes every 4096-byte recv()
+# chunk on its own. A multi-byte UTF-8 character split across two chunks (or
+# any non-UTF-8 byte, e.g. a cp1252 label) raises UnicodeDecodeError halfway
+# through a reply, and the rest of that reply stays in the socket: every later
+# call then reads the previous call's answer (seen as open_scene returning `1`
+# and a Lens Workflow run on the wrong scene). Here the whole reply is read as
+# bytes up to the terminating newline and decoded once; if the read itself
+# fails the socket is closed, so the next call reconnects on a clean stream
+# instead of reading stale bytes.
+# --------------------------------------------------------------------------
+
+_original_sync = sypy.SyPyCore.Sync
+
+
+def _decode(raw: bytes) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")
+
+
+class _ReplyBytes:
+    """Stands in for the socket while the original parser runs: hands it the
+    already-read, already-decoded reply in one piece."""
+
+    def __init__(self, text: str):
+        self._data = text.encode("utf-8")
+
+    def recv(self, _n):
+        d, self._data = self._data, b""
+        return d
+
+
+def _sync_fixed(self):
+    if not self.conn_open:
+        self.ClearResults()
+        return 0
+    sock = self.conn_socket
+    raw = b""
+    try:
+        sock.sendall(b"\n")                 # echo-back of this is the sync point
+        while True:
+            more = sock.recv(65536)
+            if not more:                    # EOF: SynthEyes went away
+                self.conn_open = False
+                sock.close()
+                break
+            raw += more
+            if b"\n" in more:
+                break
+    except BaseException:
+        # Desynced mid-reply: never reuse this stream.
+        self.conn_open = False
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+    if not raw.endswith(b"\n"):
+        raw += b"\n"
+    # Re-run SyPy's own tokenizer on the complete reply (it re-encodes and
+    # decodes as UTF-8, which is lossless for the text we just decoded).
+    text = _decode(raw)
+    self.conn_socket = _ReplyBytes(text)
+    self.Send = lambda _m: True              # the parser sends "\n" first
+    try:
+        return _original_sync(self)
+    finally:
+        del self.Send                        # back to the class method
+        self.conn_socket = sock
+
+
+sypy.SyPyCore.Sync = _sync_fixed
+
+
+# --------------------------------------------------------------------------
 # Serialisation of SyPy values to JSON-safe data
 # --------------------------------------------------------------------------
 
@@ -232,6 +308,18 @@ class Bridge:
         if not h.OpenExisting(self.port, self.pin):
             return False
         h.core.conn_socket.settimeout(Config.timeout)
+        # Prove the stream is in step before handing it out: a fresh
+        # connection must answer a version query with a version string.
+        try:
+            v = h.Version()
+        except Exception:
+            v = None
+        if not (isinstance(v, str) and v[:1].isdigit()):
+            try:
+                h.core.Close()
+            except Exception:
+                pass
+            return False
         self.hlev = h
         return True
 

@@ -213,6 +213,39 @@ Workflow **[verified]** (SynthEyes 2026.2):
    (Shot Setup process/store depth must be float/half) and do any display
    conversion in comp. Say this to the artist.
 
+### Distorted shot: two-pass deliverables (Blender layout + NukeX) **[verified]**
+
+`Blender (Python)` **refuses** while the solver holds distortion ("You must run
+the Lens Workflow script first"), so a distorted shot goes through the
+**Redistorted(2)** (two-pass) lens workflow before the Blender export:
+
+1. Save `<shot>_track_v001.sni` (solved, lens parameters solved, before the
+   workflow).
+2. Lens Workflow with 1001 Undistorted(1) = false, **1002 Redistorted(2) =
+   true**, 1003/1004 = false, 1005 = true, then OK. The shot becomes an
+   **overscan undistorted** image that keeps every plate pixel: on the 2048x1080
+   rooftop EXR it became 3072x1620 (1.5x), FOV 66.8 -> 89.3 deg, back plate
+   24.892 -> 37.338 mm, focal unchanged (18.88 mm), lens parameters 0 (moved to
+   the image prep), `rmserr` unchanged. Check `status` for `crash_warning`.
+3. Save as `<shot>_track_v002_2pass.sni`.
+4. Exports from this scene:
+   - `Blender (Python)`: render 3072x1620, sensor 37.338 mm, lens 18.88 mm,
+     frames 1001-1179. Its background image still points at the ORIGINAL
+     distorted plate: the layout must use the undistorted overscan sequence
+     (`save_image_sequence` from this scene gives exactly that geometry).
+   - `Alembic 1.5+` / `Filmbox FBX`: same overscan camera.
+   - `Nuke (Current)` with `{"Timeline setup": "Match frames", "Use LensDistort
+     node": true}`: the exporter reverts the lens workflow by itself (the
+     "Remove Lens Workflow:" option made no difference): native 2048x1080 Root
+     and Read, Camera2 with haperture 24.892, focal 18.88 and a `win_translate`
+     lens-centre offset, and **LensDistortion2** nodes "Cam1UnDistort" (output
+     Undistort) and "Cam1ReDistort" (Redistort) using preset "3DEqualizer/3DE4
+     Radial - Standard, Degree 4" with the solved coefficients. That is the
+     NukeX apply/remove-distortion setup: undistort the plate, comp CG rendered
+     with the overscan camera, redistort, merge over the plate.
+5. Undistorted shot (no distortion solved): skip the workflow; every export
+   above uses the plate as is; PNGs are still delivered.
+
 ### Dialog fields in general
 
 `popup_info` lists controls with ids and enabled flags; `set_dialog_value(
@@ -247,6 +280,17 @@ work too (click the "..." button by id, set the Edit with id 1001, click Save).
   .ext Title`). A wrong name returns `written:false` and a dialog "Unknown kind
   of export?": `popup_click("ok")` and retry.
 - Exporters may show option dialogs; if `written` is false check `popup`.
+- **Exporter options [verified]:** `export(..., options={label: value})` runs the
+  exporter from its menu, fills its settings dialog by the label text, checks
+  every value reads back and only then exports; `options={}` = current values
+  through the dialog. Unknown label or bad dropdown value: error listing the
+  labels/choices, dialog cancelled, an existing target file restored (SynthEyes
+  itself deletes it on cancel). "Open the exported file", "Message at end" and
+  "Export to clipboard?" are forced off. Nuke (Current) labels include
+  "Timeline setup" (Active part / Entire shot / Match frames; Match frames keeps
+  the plate's own numbers and ignores "Starting frame#"), "Starting frame#",
+  "Use LensDistort node", "Allow solver distortion", "Maya Overscan %",
+  "STMap File Type", "Projection screens", "Output trackers as:".
 - Ask before overwriting an existing export. Name files with show/shot/version.
 - Verify downstream: frame range and first frame number, axis/up (SynthEyes
   scene axis mode), units/scale, and camera name in the destination app. Tell
@@ -271,6 +315,12 @@ close it.
   means a typo: check `list_actions` or the Sizzle manual's attribute names.
 - If a call fails with "connection lost", SynthEyes was closed or crashed:
   `status`, then `launch`. Do not loop retries.
+- **"SynthEyes Imminent Crash"**: `status` shows `crash_warning`, and save,
+  export, open/new scene, `run_action` and `save_image_sequence` refuse. Do not
+  click the dialog; tell the artist what was running and the last good `.sni`.
+  Never trust a file saved after the warning.
+- `open_scene` returns `opened: true` only when the scene file that is now
+  loaded is the one asked for; anything else is a failure, so stop there.
 - Never work around the license terms: interactive, one machine, directed by
   the artist; no unattended batch farms, shared licenses or third-party services.
 

@@ -67,7 +67,11 @@ opening an image sequence makes SynthEyes write an `.ifl` beside the images.
 
 - Unknown attribute names read as `null`; they do not raise.
 - Frames are 0-based. Most numerics return as floats (booleans are 0.0/1.0).
-- `SyPyCore.Send()` mishandles partial writes; patched in `bridge.py`.
+- `SyPyCore.Send()` mishandles partial writes, and `SyPyCore.Sync()` decodes
+  per 4 KB chunk (split UTF-8 char -> exception mid-reply -> stream desync);
+  both patched in `bridge.py`, covered offline by `tests/test_sync.py`.
+- SynthEyes deletes an existing export target if the export is cancelled after
+  its file dialog; `_export_with_options` backs it up and restores it.
 - `Popup()` also reports progress dialogs ("Computing Blips", has a Stop
   button): poll, don't click Stop.
 - Button names in dialogs include `&` accelerators; `popup_click` normalizes.

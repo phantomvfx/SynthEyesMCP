@@ -248,6 +248,52 @@ async def main():
             import shutil
             shutil.rmtree(seq_dir, ignore_errors=True)
 
+            # export(options=...) through the exporter's own settings dialog
+            exp_dir = tempfile.mkdtemp(prefix="syn_mcp_exp_")
+            nk = os.path.join(exp_dir, "shot.nk")
+            err, v = await call(s, "export", export_type="Nuke (Current)", export_file=nk,
+                                options={"Timeline setup": "Entire shot", "Starting frame#": 1001})
+            check("export(options) fills the dialog by label and writes the file",
+                  not err and v.get("written") is True and os.path.getsize(nk) > 500
+                  and v["options"].get("Timeline setup") == "Entire shot", v)
+            check("export(options) forces 'Open the exported file' off",
+                  not err and v["options"].get("Open the exported file") is False, v.get("options") if not err else v)
+            txt = open(nk, encoding="utf-8", errors="replace").read() if os.path.exists(nk) else ""
+            check("Nuke export honours Starting frame# 1001", "first_frame 1001" in txt,
+                  [l.strip() for l in txt.splitlines() if "_frame" in l][:4])
+            err, v = await call(s, "export", export_type="Nuke (Current)",
+                                export_file=os.path.join(exp_dir, "b.nk"), options={"No such option": 1})
+            check("export(options) unknown label is an error listing labels",
+                  err and "Timeline setup" in str(v), v)
+            err, st = await call(s, "status")
+            check("unknown label cancels the dialog (nothing left open)",
+                  not err and st["popup"].get("open") is False and not os.path.exists(os.path.join(exp_dir, "b.nk")),
+                  st.get("popup"))
+            # bad value on an EXISTING file: passes the "Confirm Save As" prompt,
+            # cancels the dialog, and the previous file survives (SynthEyes deletes it)
+            prev = open(nk, "rb").read() if os.path.exists(nk) else b""
+            err, v = await call(s, "export", export_type="Nuke (Current)", export_file=nk,
+                                options={"Timeline setup": "No such value"})
+            check("export(options) bad dropdown value is an error listing choices",
+                  err and "Match frames" in str(v), v)
+            err, st = await call(s, "status")
+            check("bad value cancels the dialog too (nothing left open)",
+                  not err and st["popup"].get("open") is False, st.get("popup"))
+            check("cancelled export leaves the previous file intact",
+                  prev and os.path.exists(nk) and open(nk, "rb").read() == prev)
+            err, v = await call(s, "export", export_type="Nuke (Current)", export_file=nk,
+                                options={"Timeline setup": "Entire shot"})
+            check("export(options) overwrites an existing file (Confirm Save As answered)",
+                  not err and v.get("written") is True, v)
+            err, v = await call(s, "export", export_type="No Such Exporter",
+                                export_file=os.path.join(exp_dir, "c.nk"), options={})
+            check("export(options) unknown exporter is an error", err, v)
+            shutil.rmtree(exp_dir, ignore_errors=True)
+
+            # open_scene verifies what got loaded
+            err, v = await call(s, "open_scene", path=os.path.join(exp_dir, "missing.sni"))
+            check("open_scene on a missing file is an error", err and "no such file" in str(v), v)
+
             # optional: real auto-track + solve on user-provided footage
             real = os.environ.get("SYN_TEST_PLATE")
             if real:

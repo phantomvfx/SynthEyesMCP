@@ -65,6 +65,17 @@ def buttons(hwnd: int) -> list[dict]:
     return out
 
 
+TDM_CLICK_BUTTON = 0x0400 + 102     # WM_USER + 102
+IDYES = 6
+
+
+def taskdialog_yes(hwnd: int) -> None:
+    """Press Yes in a Windows TaskDialog (e.g. the file dialog's "Confirm Save
+    As ... already exists. Replace it?"). Its buttons are drawn by DirectUI, not
+    child Button windows, so BM_CLICK cannot reach them."""
+    _u.PostMessageW(W.HWND(hwnd), TDM_CLICK_BUTTON, IDYES, 0)
+
+
 def click_button(hwnd: int, label: str) -> str:
     """Post BM_CLICK to the standard button labelled `label` (case/&-insensitive)
     in dialog `hwnd`. Returns the clicked label; raises LookupError if absent."""

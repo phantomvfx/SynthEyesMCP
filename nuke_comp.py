@@ -108,6 +108,13 @@ def build():
     wexr["create_directories"].setValue(True)
     wexr.setInput(0, nd["final"])
     wexr.setXYpos(nd["final"].xpos(), nd["final"].ypos() + 120)
+    # SynthEyes' final merge lays its tracker cubes over the plate: a check, not a
+    # comp. Disabled, Merge2 passes input B (the plate), so Write_comp_exr renders
+    # a clean plate until real CG goes in.
+    fin = nd["final"]
+    if fin.Class() == "Merge2":
+        fin["disable"].setValue(True)
+        fin["label"].setValue("SynthEyes cubes over plate\n(enable to check the track)")
     note = nuke.nodes.StickyNote(label=job["note"], xpos=x - 600, ypos=y - 300)
     note["note_font_size"].setValue(14)
     os.makedirs(os.path.dirname(job["comp_nk"]), exist_ok=True)
@@ -122,6 +129,11 @@ def build():
         for f in range(a, b + 1):              # frame by frame: progress + resumable
             put(stage="png", frame=f, done=f - a, total=b - a + 1)
             nuke.execute(wpng, f, f)
+    # the delivered plates/QC must not be overwritten by a later Render All
+    for wr in (wpng, wqc):
+        wr["disable"].setValue(True)
+        wr["label"].setValue("delivered; re-enable only to re-render")
+    nuke.scriptSaveAs(job["comp_nk"], overwrite=1)
     put(stage="done")
 
 
@@ -147,8 +159,48 @@ def verify():
             "file": w["file"].value(), "input": w.input(0).name() if w.input(0) else None,
             "transform": w["transformType"].value(), "display": w["ocioDisplay"].value(),
             "view": w["ocioView"].value(), "colorspace": w["colorspace"].value(),
-            "datatype": w["datatype"].value(), "size": fmt(w)}
+            "datatype": w["datatype"].value(), "size": fmt(w),
+            "disabled": bool(w["disable"].value())}
+    out["final_disabled"] = bool(nd["final"]["disable"].value()) if nd["final"] else None
+    out["exr_roundtrip"] = exr_roundtrip(nd)
     put(stage="verified", verify=out)
+
+
+def exr_roundtrip(nd):
+    """Render one frame of Write_comp_exr (to a temp file; the comp is not saved)
+    and compare the file's raw values with the plate EXR's: the clean comp must
+    give back the plate (ACES2065-1 in -> working space -> ACES2065-1 out)."""
+    w = nuke.toNode("Write_comp_exr")
+    if w is None or nd["read"] is None:
+        return None
+    f = int(job["frames"][0] + job["frames"][1]) // 2
+    tmp = os.path.join(os.path.dirname(job["status_file"]), "_verify_roundtrip.####.exr")
+    w["file"].setValue(tmp.replace("\\", "/"))
+    nuke.execute(w, f, f)
+    out_file = tmp.replace("####", f"{f:04d}")
+    src = nuke.nodes.Read(file=nd["read"]["file"].value(), first=f, last=f, raw=True)
+    dst = nuke.nodes.Read(file=out_file.replace("\\", "/"), raw=True)
+    W, H = src.width(), src.height()
+    worst, n, total, examples = 0.0, 0, 0.0, []
+    for i in range(5):
+        for j in range(4):
+            x, y = (i + 0.5) * W / 5, (j + 0.5) * H / 4
+            for ch in ("rgba.red", "rgba.green", "rgba.blue"):
+                a = src.sample(ch, x, y, frame=f)
+                b = dst.sample(ch, x, y, frame=f)
+                worst = max(worst, abs(a - b) / max(abs(a), 0.05))
+                total += abs(a)
+                n += 1
+                if len(examples) < 3:
+                    examples.append([round(a, 5), round(b, 5)])
+    try:
+        os.remove(out_file)
+    except OSError:
+        pass
+    if total == 0:                     # an all-black read would "match" too
+        worst = 1.0
+    return {"frame": f, "samples": n, "max_rel_diff": worst, "examples_src_out": examples,
+            "sizes": [[W, H], [dst.width(), dst.height()]]}
 
 
 try:

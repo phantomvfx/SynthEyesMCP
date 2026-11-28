@@ -332,9 +332,15 @@ shots/<shot>/track/v001/plates/<shot>_undist_v001.####.png   (or _plate_
   Read as **ACES2065-1**. The SynthEyes camera, lens and tracker tree is
   pasted in. Root = render resolution (3072x1620 overscan when distorted),
   plate frames, exact 23.976. `Write_comp_exr` (ACES2065-1, 16-bit half) sits
-  on the final redistorted 2048x1080 comp and is **not rendered**.
+  on the final redistorted 2048x1080 output and is **not rendered**. SynthEyes'
+  own "cubes over plate" merge there is **disabled** (labelled), so the comp
+  renders a clean plate until real CG goes in; enable it to eyeball the track.
   `Write_layout_png` and `Write_qc_png` use **sRGB - Display / ACES 1.0 - SDR
-  Video**, 8 bit.
+  Video**, 8 bit, and are **disabled after rendering**, so Render All can't
+  overwrite the delivered plates.
+- Verification also renders one frame of `Write_comp_exr` to temp: the clean
+  comp gives the plate EXR back exactly (rooftop: 0.0 difference over 60
+  samples), which checks the ACES2065-1 in/out path with real pixels.
 - **Layout PNGs (always produced):** distorted shot = plate through SynthEyes'
   LensDistortion2 Undistort at the overscan size, the same geometry as the
   Alembic camera; undistorted shot = the plate itself. About 1.3 s a frame at

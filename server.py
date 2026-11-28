@@ -1999,12 +1999,18 @@ def nuke_comp_status(project_root: str, shot: str, track_version: int = 1,
         raise BridgeError("no Nuke build for this shot/version; run build_nuke_comp")
     st = json.load(open(p["status"], encoding="utf-8"))
     stage = st.get("stage")
+
+    def mark_failed(err):
+        if (man.get("layout_plates") or {}).get("status") == "rendering":
+            man["layout_plates"] = {"status": "failed", "error": err}
+            _write_json_atomic(p["manifest_path"], man)
+        return {"state": "failed", "error": err}
     if stage == "failed":
-        return {"state": "failed", "error": st.get("error"), "trace": st.get("trace")}
+        return dict(mark_failed(st.get("error")), trace=st.get("trace"))
     if stage != "done":
         if not _pid_alive(int(st.get("pid") or 0)) and time.time() - st.get("started", 0) > 20:
-            return {"state": "failed", "error": f"Nuke (pid {st.get('pid')}) exited during "
-                    f"stage {stage!r} without finishing"}
+            return mark_failed(f"Nuke (pid {st.get('pid')}) exited during "
+                               f"stage {stage!r} without finishing")
         return {"state": "running", "stage": stage, "frame": st.get("frame"),
                 "done": st.get("done"), "total": st.get("total"),
                 "elapsed_s": round(time.time() - st.get("started", time.time()))}
@@ -2043,6 +2049,13 @@ def nuke_comp_status(project_root: str, shot: str, track_version: int = 1,
     want("PNG write size", wp.get("size"), [w, h])
     we = v["Write_comp_exr"] or {}
     want("EXR write colourspace", we.get("colorspace"), "ACES2065-1")
+    want("enabled writes [png, qc, exr]",
+         [wp.get("disabled"), (v["Write_qc_png"] or {}).get("disabled"), we.get("disabled")],
+         [True, True, False])
+    want("SynthEyes cube merge disabled (clean final comp)", v.get("final_disabled"), True)
+    rt = v.get("exr_roundtrip") or {}
+    if not rt or rt.get("max_rel_diff", 1) > 2e-3 or rt["sizes"][0] != rt["sizes"][1]:
+        problems.append(f"final EXR does not give back the plate: {rt}")
     pngs = _seq_files(p["png_first"]) if job["render_png"] else []
     if job["render_png"]:
         nums = sorted(int(os.path.basename(f).split(".")[-2]) for f in pngs)
@@ -2056,8 +2069,7 @@ def nuke_comp_status(project_root: str, shot: str, track_version: int = 1,
     if len(qc) != 3:
         problems.append(f"{len(qc)} QC frames, expected 3")
     if problems:
-        return {"state": "failed", "error": "verification failed: " + "; ".join(problems),
-                "verify": v}
+        return dict(mark_failed("verification failed: " + "; ".join(problems)), verify=v)
     rel = lambda x: os.path.relpath(x, p["track_dir"]).replace("\\", "/")
     plates = {"status": "complete" if job["render_png"] else "not_rendered",
               "path": rel(p["png_path"]), "frames": [a, b], "count": len(pngs),

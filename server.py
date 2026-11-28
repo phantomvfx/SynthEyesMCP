@@ -599,14 +599,15 @@ def add_layout_cones(trackers: Optional[list[str]] = None, object: str = "",
                 height = 1.0
         radius = 0.35 * height
         verts, faces = _cone_geometry(height, radius, segments, up, tip_down)
-        removed = 0
+        removed: list[str] = []
         made = []
         with Bridge.undo(h, title):
             if replace:
                 for m in list(h.Meshes()):
-                    if str(m.Get("nm")).startswith(CONE_PREFIX):
+                    nm_ = str(m.Get("nm"))
+                    if nm_.startswith(CONE_PREFIX):
                         h.Delete(m)
-                        removed += 1
+                        removed.append(nm_)
             for nm, pos in chosen:
                 m = h.CreateNew("MESH")
                 m.Set("nm", CONE_PREFIX + nm)
@@ -617,7 +618,8 @@ def add_layout_cones(trackers: Optional[list[str]] = None, object: str = "",
                 m.Call("UpdateVtxs")
                 m.Set("trans", sytrans.SyTrans([float(pos[0]), float(pos[1]), float(pos[2])]))
                 made.append(CONE_PREFIX + nm)
-        return {"object": host.Get("nm"), "added": len(made), "removed_old": removed,
+        return {"object": host.Get("nm"), "added": len(made), "removed_old": len(removed),
+                "removed_names": removed[:50],
                 "skipped": skipped, "height": round(height, 4), "radius": round(radius, 4),
                 "up_axis": "Z" if up == 2 else "Y", "tip_down": tip_down,
                 "names": made[:20], "next": "save_scene, then export (the cones "

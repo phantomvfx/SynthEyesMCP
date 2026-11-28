@@ -266,18 +266,30 @@ ground contacts and heights read clearly in layout.
 - **Size:** automatic, 2.5% of the median camera-to-point distance; it was
   1.15 units tall on the rooftop. Set `size` for a fixed height.
 - **Filtering:** `max_error_hpix` drops weak points; `trackers=[...]` picks
-  points by name. `replace=true` (the default) swaps out an earlier set.
+  points by name. `replace=true` (the default) swaps out an earlier set by
+  deleting every mesh named `cone_*`. The result lists `removed_names`; check
+  it if the artist made their own `cone_` meshes.
 - **Undo:** the whole add is one undo step.
 - **Not supported:** trackers on moving objects are refused for now.
 
-Save, then export. The cones travel with `Blender (Python)`, `Alembic 1.5+`
-and `Filmbox FBX` in the camera's coordinates.
+Save, then export. Verified on the rooftop two-pass scene (62 cones added in
+0.8 s), each format imported into headless Blender:
+- **`Blender (Python)`:** each cone tip, seen through the exported camera,
+  lands on its SynthEyes 2D track: 132 samples over 3 frames, mean 0.19 px,
+  max 0.76 px at 3072x1620. Every cone's mesh has the right shape in world
+  space (tip lowest, height and radius as reported).
+- **`Alembic 1.5+`:** cone positions are identical to the .py import.
+- **`Filmbox FBX`:** cone positions match after a uniform **x0.0254** scale,
+  because SynthEyes writes the FBX in inches. Its camera also imports into
+  Blender with a WRONG focal length (34.89 mm on a 37.338 mm sensor, about 56
+  deg instead of 89.3 deg). **Don't use FBX for the Blender camera**; use the
+  .py or Alembic export.
+- **Up axis:** a Z-up scene (axisMode 0) and a Y-up scene (axisMode 1) give
+  identical results. Axis mode 2 (Y-up-left) is untested.
 
-Verified on the rooftop two-pass scene: 62 cones were added in 0.8 s. In
-Blender each cone tip, seen through the exported camera, lands on its
-SynthEyes 2D track (132 samples over 3 frames, mean 0.19 px, max 0.76 px at
-3072x1620). Re-run the check with `tests/blender_check_cones.py`: headless
-Blender, never the artist's open session.
+Re-run the check with `tests/blender_check_cones.py <export.py> <uv.json>
+1001 [cones.abc cones.fbx]`. It runs in headless Blender, never in the
+artist's open session.
 
 The Alembic exporter also has its own "Create trackers chisels" option, which
 puts small inverted pyramids at every tracker in Alembic only. The cones are

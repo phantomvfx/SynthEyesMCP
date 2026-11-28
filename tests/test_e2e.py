@@ -363,6 +363,15 @@ async def main():
                       not err and v2["removed_old"] == n_solved and v2["added"] == keep, (v2, keep, thr))
                 if err:
                     v2 = {"added": -1}
+                check("cones: replace lists the removed mesh names",
+                      not err and len(v2.get("removed_names", [])) == min(50, n_solved)
+                      and all(n.startswith("cone_") for n in v2["removed_names"]), v2)
+                count_cones = "len([m for m in hlev.Meshes() if m.Get('nm').startswith('cone_')])"
+                err, u = await call(s, "run_python", code=f"hlev.Undo()\n{count_cones}")
+                check("cones: the replace is ONE undo step (Undo brings back the first set)",
+                      not err and u["result"] == n_solved, u)
+                err, u = await call(s, "run_python", code=f"hlev.Redo()\n{count_cones}")
+                check("cones: Redo re-applies it", not err and u["result"] == v2["added"], u)
                 err, mv = await call(s, "run_python", code="[m.Get('nm') for m in hlev.Meshes()]")
                 cones = [n for n in mv["result"] if n.startswith("cone_")]
                 check("cones: meshes in the scene match", len(cones) == v2["added"], len(cones))

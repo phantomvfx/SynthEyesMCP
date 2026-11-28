@@ -89,9 +89,34 @@ def check_sampled_frames():
     assert _sampled_frames(0, 10, 5) == [0, 5, 10]
 
 
+def check_nonzero_anim_start():
+    from server import _pointcloud_doc, _rebase_frames, _sampled_frames
+    frames = _sampled_frames(10, 20, 5)                 # scene range starts at frame 10
+    raw = [{"nm": "T1", "wvec": [0, 0, 0], "errorHpix": 0.1, "isFar": 0,
+            "uv": {10: (-1.0, -1.0), 15: (0.0, 0.0)}}]
+    raw0, sampled0 = _rebase_frames(raw, frames, 10)
+    assert sampled0 == [0, 5, 10] and set(raw0[0]["uv"]) == {0, 5}
+    d = _pointcloud_doc(raw0, 1001, (100, 100), {"shot": "S", "version": "v001",
+                        "frames": [1001, 1011], "axis": "Z-up", "step": 5,
+                        "sampled": sampled0})
+    assert list(d["trackers"][0]["uv"]) == ["1001", "1006"]
+    assert d["sampling"]["frames"] == [1001, 1006, 1011]
+    assert raw[0]["uv"] == {10: (-1.0, -1.0), 15: (0.0, 0.0)}   # input untouched
+
+
+def check_auto_step():
+    from server import _pointcloud_auto_step
+    assert _pointcloud_auto_step(62, 179) == 1           # rooftop: ~11 s
+    assert _pointcloud_auto_step(300, 1000) == 5         # ~300 s > 60 s
+    assert _pointcloud_auto_step(100, 600) == 1          # exactly 60 s: not over
+    assert _pointcloud_auto_step(101, 600) == 5
+
+
 for label, fn in [("pointcloud doc: pixels, plate-numbered keys, lifetime over sampled frames",
                    check_pointcloud_doc),
-                  ("sampled frames: every Nth plus first, middle, last", check_sampled_frames)]:
+                  ("sampled frames: every Nth plus first, middle, last", check_sampled_frames),
+                  ("pointcloud keys start at first_frame when AnimStart != 0", check_nonzero_anim_start),
+                  ("pointcloud auto step: every frame unless the read is > 60 s", check_auto_step)]:
     try:
         fn()
         check(label, True)

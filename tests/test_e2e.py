@@ -133,6 +133,9 @@ async def pointcloud_checks(s, proj, shot, tag):
           and pc2["sampling"] == pc["sampling"], v)
     err, v = await call(s, "set_attr", kind="tracker", attr="nm", value=cone + "_dirty", name=cone,
                         object=man["camera"]["name"], undo_title="e2e dirty for pointcloud")
+    err2, st = await call(s, "status")
+    check(f"export_pointcloud ({tag}): set_attr dirtied the scene",
+          not err and st.get("unsaved_changes") is True, (v, st))
     err, v = await call(s, "export_pointcloud", project_root=proj, shot=shot, overwrite=True)
     check(f"export_pointcloud ({tag}): refuses with unsaved changes", err and "unsaved changes" in str(v), v)
     await call(s, "run_python", code="hlev.Undo()\nhlev.ClearChanged()")

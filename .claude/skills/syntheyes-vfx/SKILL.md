@@ -293,7 +293,7 @@ What it does (reference; don't redo by hand):
 After a solve that passed QC (and, for a distorted shot, after
 `apply_lens_workflow`):
 
-`deliver_track(project_root, shot, version=1)` writes
+`deliver_track(project_root, shot, version=1, cones=12, overwrite=False, frame_step=0)` writes (`frame_step`: pointcloud sampling, see below)
 
 ```
 <project_root>/shots/<shot>/track/v001/
@@ -337,14 +337,21 @@ don't guess:
 tracker with `name`, `pos` [x, y, z] (= its `wvec`), `error_hpix`,
 `lifetime` (valid / sampled frames), `far`, and `uv` {"1001": [px, py], ...}
 in render-image pixels, origin top-left (`px = (u + 1) / 2 * W`), only on
-sampled frames where the tracker is valid. Default (`frame_step=0`) samples
-every frame: reading is ~3,000 SyPy calls/s, ~11 s for 62 trackers x 179
-frames. For a delivery made before this existed:
-`export_pointcloud(project_root, shot, version=1)` opens the delivered
-`.sni` (refuses with unsaved changes), writes the file, sets only
+sampled frames where the tracker is valid.
+
+Sampling (`frame_step`, on both `deliver_track(..., frame_step=0)` and
+`export_pointcloud(..., frame_step=0)`): `0` = **auto, decided per shot**.
+It estimates the read as solved camera trackers x frames x 3 calls / 3,000
+calls/s; if that is <= 60 s it reads every frame (step 1), otherwise every
+5th frame plus the first, middle and last (step 5). Rooftop: 62 x 179 x 3 /
+3,000 = ~11 s -> every frame. `frame_step=N` (N >= 1) forces every Nth frame
+plus first, middle and last (N = 1: every frame); negative values are
+refused. The step used and the frames read are in `sampling` {`step`,
+`frames`}; only those frames have `uv`. For a delivery made before this
+existed: `export_pointcloud(project_root, shot, version=1)` opens the
+delivered `.sni` (refuses with unsaved changes), writes the file, sets only
 `files.pointcloud` in the manifest, never saves the scene; refuses an
-existing `pointcloud.json` unless `overwrite=true`; `frame_step=N` reads
-every Nth frame plus first, middle and last.
+existing `pointcloud.json` unless `overwrite=true`.
 
 Verified on the rooftop shot both ways: undistorted (e2e real-plate run) and
 distorted (lens-test `.sni` -> `apply_lens_workflow` -> `deliver_track`;
